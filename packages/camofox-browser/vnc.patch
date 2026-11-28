@@ -1,0 +1,218 @@
+diff -ru a/src/services/vnc.ts b/src/services/vnc.ts
+--- a/src/services/vnc.ts	2026-11-28 15:44:47.995016771 -0800
++++ b/src/services/vnc.ts	2026-11-28 16:01:18.174914440 -0800
+@@ -20,9 +20,12 @@
+ const vncSessions = new Map<string, VncSession>();
+ const CONFIG = loadConfig();
+ const VNC_TIMEOUT_MS = CONFIG.vncTimeoutMs;
+-const NOVNC_PATH = '/opt/noVNC';
++const NOVNC_PATH = CONFIG.novncPath;
+ const BASE_WS_PORT = CONFIG.vncBasePort;
+ const VNC_HOST = CONFIG.vncHost;
++const VNC_BIND = CONFIG.vncBind;
++const VNC_PUBLIC_URL = CONFIG.vncPublicUrl;
++const PROCESS_EXIT_TIMEOUT_MS = 3000;
+ 
+ export function getVncSession(userId: string): VncSession | undefined {
+ 	return vncSessions.get(String(userId));
+@@ -50,7 +53,29 @@
+ }
+ 
+ function buildVncUrl(wsPort: number, token: string): string {
+-	return `http://${VNC_HOST}:${wsPort}/vnc.html?autoconnect=true&resize=scale&token=${token}`;
++	const base = VNC_PUBLIC_URL ?? `http://${VNC_HOST}:${wsPort}`;
++	return `${base}/vnc.html?autoconnect=true&resize=scale&token=${token}`;
++}
++
++function x11vncEnv(): NodeJS.ProcessEnv {
++	const env = { ...process.env };
++	delete env.WAYLAND_DISPLAY;
++	return env;
++}
++
++function hasExited(proc: ChildProcess): boolean {
++	return proc.exitCode !== null || proc.signalCode !== null;
++}
++
++function waitForExit(proc: ChildProcess, timeoutMs: number): Promise<void> {
++	if (hasExited(proc)) return Promise.resolve();
++	return new Promise((resolve) => {
++		const timer = setTimeout(resolve, timeoutMs);
++		proc.once('exit', () => {
++			clearTimeout(timer);
++			resolve();
++		});
++	});
+ }
+ 
+ export async function startVnc(
+@@ -67,6 +92,13 @@
+ 
+ 	await stopVnc(normalizedUserId);
+ 
++	// Every session shares one websockify port, so only one viewer can exist at
++	// a time: the most recent caller takes over from any other user.
++	for (const otherUserId of Array.from(vncSessions.keys())) {
++		log('info', 'vnc session preempted', { userId: otherUserId, by: normalizedUserId });
++		await stopVnc(otherUserId);
++	}
++
+ 	const token = randomBytes(16).toString('hex');
+ 	const wsPort = BASE_WS_PORT;
+ 	const vncPort = 5900 + parseDisplayIndex(normalizedDisplay);
+@@ -83,9 +115,17 @@
+ 			'-shared',
+ 			'-listen',
+ 			'127.0.0.1',
++			// -listen only restricts IPv4. libvncserver otherwise also serves the
++			// password-less display on every IPv6 interface, on port 5900.
++			'-rfbportv6',
++			String(vncPort),
++			'-listenv6',
++			'::1',
+ 			'-noxdamage',
+ 		],
+-		{ stdio: 'pipe' },
++		// x11vnc refuses to start when it sees a Wayland session, even with an
++		// explicit -display, which happens when the server runs from a desktop.
++		{ stdio: 'pipe', env: x11vncEnv() },
+ 	);
+ 
+ 	x11vncProcess.on('error', (err) => {
+@@ -94,7 +134,11 @@
+ 
+ 	await sleep(300);
+ 
+-	const websockifyProcess = spawn('websockify', ['--web', NOVNC_PATH, String(wsPort), `127.0.0.1:${vncPort}`], { stdio: 'pipe' });
++	const websockifyProcess = spawn(
++		'websockify',
++		['--web', NOVNC_PATH, `${VNC_BIND}:${wsPort}`, `127.0.0.1:${vncPort}`],
++		{ stdio: 'pipe' },
++	);
+ 
+ 	websockifyProcess.on('error', (err) => {
+ 		log('error', 'websockify process error', { userId: normalizedUserId, error: err.message });
+@@ -103,6 +147,13 @@
+ 	await sleep(500);
+ 
+ 	if (x11vncProcess.exitCode !== null) {
++		// Otherwise the orphaned websockify keeps the shared port bound.
++		try {
++			websockifyProcess.kill('SIGTERM');
++		} catch {
++			// ignore cleanup errors
++		}
++		await waitForExit(websockifyProcess, PROCESS_EXIT_TIMEOUT_MS);
+ 		throw new Error(`x11vnc exited early with code ${x11vncProcess.exitCode}`);
+ 	}
+ 	if (websockifyProcess.exitCode !== null) {
+@@ -151,32 +202,30 @@
+ 	if (!session) return false;
+ 
+ 	clearTimeout(session.timeoutHandle);
++	vncSessions.delete(normalizedUserId);
+ 
+-	try {
+-		session.websockifyProcess.kill('SIGTERM');
+-	} catch {
+-		// ignore cleanup errors
+-	}
+-	try {
+-		session.x11vncProcess.kill('SIGTERM');
+-	} catch {
+-		// ignore cleanup errors
+-	}
+-
+-	setTimeout(() => {
++	const processes = [session.websockifyProcess, session.x11vncProcess];
++	for (const proc of processes) {
+ 		try {
+-			session.websockifyProcess.kill('SIGKILL');
++			proc.kill('SIGTERM');
+ 		} catch {
+ 			// ignore cleanup errors
+ 		}
++	}
++
++	// Wait for the processes to exit so the shared websockify port is free
++	// before a new session binds it.
++	await Promise.all(processes.map((proc) => waitForExit(proc, PROCESS_EXIT_TIMEOUT_MS)));
++	for (const proc of processes) {
++		if (hasExited(proc)) continue;
+ 		try {
+-			session.x11vncProcess.kill('SIGKILL');
++			proc.kill('SIGKILL');
+ 		} catch {
+ 			// ignore cleanup errors
+ 		}
+-	}, 3000).unref();
++	}
++	await Promise.all(processes.map((proc) => waitForExit(proc, PROCESS_EXIT_TIMEOUT_MS)));
+ 
+-	vncSessions.delete(normalizedUserId);
+ 	log('info', 'vnc stopped', { userId: normalizedUserId });
+ 	return true;
+ }
+diff -ru a/src/utils/config.ts b/src/utils/config.ts
+--- a/src/utils/config.ts	2026-11-28 15:44:47.995198058 -0800
++++ b/src/utils/config.ts	2026-11-28 15:45:37.554152911 -0800
+@@ -71,6 +71,9 @@
+   CAMOFOX_FAILURE_THRESHOLD?: string;
+   CAMOFOX_VNC_BASE_PORT?: string;
+   CAMOFOX_VNC_HOST?: string;
++  CAMOFOX_VNC_BIND?: string;
++  CAMOFOX_VNC_PUBLIC_URL?: string;
++  CAMOFOX_NOVNC_PATH?: string;
+   CAMOFOX_YT_DLP_TIMEOUT_MS?: string;
+   CAMOFOX_YT_BROWSER_TIMEOUT_MS?: string;
+   CAMOFOX_VNC_RESOLUTION?: string;
+@@ -119,6 +122,9 @@
+   vncTimeoutMs: number;
+   vncBasePort: number;
+   vncHost: string;
++  vncBind: string;
++  vncPublicUrl: string | undefined;
++  novncPath: string;
+   presetsFile: string | undefined;
+   proxyProfilesFile: string | undefined;
+   idleTimeoutMs: number;
+@@ -184,6 +190,9 @@
+   CAMOFOX_YT_BROWSER_TIMEOUT_MS?: string;
+   CAMOFOX_VNC_BASE_PORT?: string;
+   CAMOFOX_VNC_HOST?: string;
++  CAMOFOX_VNC_BIND?: string;
++  CAMOFOX_VNC_PUBLIC_URL?: string;
++  CAMOFOX_NOVNC_PATH?: string;
+   CAMOFOX_VNC_RESOLUTION?: string;
+   CAMOFOX_VNC_TIMEOUT_MS?: string;
+   CAMOFOX_HEADLESS?: string;
+@@ -392,6 +401,9 @@
+   const vncTimeoutMs = Math.max(10000, parsePositiveIntOrDefault(env.CAMOFOX_VNC_TIMEOUT_MS, 120000));
+   const vncBasePort = Math.max(1, parsePositiveIntOrDefault(env.CAMOFOX_VNC_BASE_PORT, 6080));
+   const vncHost = env.CAMOFOX_VNC_HOST || 'localhost';
++  const vncBind = env.CAMOFOX_VNC_BIND || '127.0.0.1';
++  const vncPublicUrl = env.CAMOFOX_VNC_PUBLIC_URL ? env.CAMOFOX_VNC_PUBLIC_URL.replace(/\/+$/, '') : undefined;
++  const novncPath = env.CAMOFOX_NOVNC_PATH || '/opt/noVNC';
+   const presetsFile = env.CAMOFOX_PRESETS_FILE || undefined;
+   const proxyProfilesFile = env.CAMOFOX_PROXY_PROFILES_FILE || undefined;
+   const idleTimeoutMs = parsePositiveIntOrDefault(env.CAMOFOX_IDLE_TIMEOUT_MS, 1800000);
+@@ -427,6 +439,9 @@
+     vncTimeoutMs,
+     vncBasePort,
+     vncHost,
++    vncBind,
++    vncPublicUrl,
++    novncPath,
+     presetsFile,
+     proxyProfilesFile,
+     idleTimeoutMs,
+@@ -495,6 +510,9 @@
+       CAMOFOX_FAILURE_THRESHOLD: env.CAMOFOX_FAILURE_THRESHOLD,
+       CAMOFOX_VNC_BASE_PORT: env.CAMOFOX_VNC_BASE_PORT,
+       CAMOFOX_VNC_HOST: env.CAMOFOX_VNC_HOST,
++      CAMOFOX_VNC_BIND: env.CAMOFOX_VNC_BIND,
++      CAMOFOX_VNC_PUBLIC_URL: env.CAMOFOX_VNC_PUBLIC_URL,
++      CAMOFOX_NOVNC_PATH: env.CAMOFOX_NOVNC_PATH,
+       CAMOFOX_YT_DLP_TIMEOUT_MS: env.CAMOFOX_YT_DLP_TIMEOUT_MS,
+       CAMOFOX_YT_BROWSER_TIMEOUT_MS: env.CAMOFOX_YT_BROWSER_TIMEOUT_MS,
+       CAMOFOX_VNC_RESOLUTION: env.CAMOFOX_VNC_RESOLUTION,
