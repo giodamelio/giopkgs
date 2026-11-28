@@ -24,6 +24,8 @@
   screenpipe-app = "no longer used, and an expensive CI build, 2026-10";
   screenpipe-cli = "no longer used, and an expensive CI build, 2026-10";
 
+  jo-camofox-browser = "replaced by redf0x1's camofox-browser fork, which runs a browser and fingerprint per user, 2026-11";
+
   steel-browser = "replaced by camofox-browser: one session at a time and JS-only stealth, 2026-11";
   steel-mcp = "only useful against steel-browser, which is archived, 2026-11";
 }

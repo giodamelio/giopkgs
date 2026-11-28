@@ -18,7 +18,7 @@
   camoufox ? null,
 }:
 buildNpmPackage rec {
-  pname = "camofox-browser";
+  pname = "jo-camofox-browser";
   version = "1.19.0";
 
   src = fetchFromGitHub {
