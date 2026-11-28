@@ -92,6 +92,7 @@
         nurl # Fetch a URL and print a Nix fetch statement with the correct hash
         prefetch-npm-deps # npmDepsHash without a build
         nodejs # inker regenerates npm lockfiles
+        npm-lockfile-fix # steel-browser's recorder lockfile lacks integrity hashes
         jq
         gh
         curl
