@@ -1,0 +1,1310 @@
+diff -ruN '--exclude=node_modules' '--exclude=dist' a/docs/getting-started.md b/docs/getting-started.md
+--- a/docs/getting-started.md	2026-11-28 15:47:15.605300252 -0800
++++ b/docs/getting-started.md	2026-11-28 15:52:07.144668373 -0800
+@@ -96,6 +96,7 @@
+ | `CAMOFOX_HTTP_RATE_LIMIT` | `60` | No | Request-per-minute limit for HTTP mode. |
+ | `CAMOFOX_HTTP_API_KEY` | none | Required for non-loopback HTTP bind | Inbound HTTP MCP Bearer token. Use at least 32 random characters. |
+ | `CAMOFOX_HTTP_ALLOWED_HOSTS` | none | No | Comma-separated Host header allowlist for HTTP transport. |
++| `CAMOFOX_HTTP_USER_ID_HEADER` | unset | No | Request header (e.g. `X-Camofox-User-Id`) naming the caller in HTTP mode. When set, requests without a valid value (`1-64` of `A-Z a-z 0-9 _ -`) get HTTP 400, and every userId sent to the browser server becomes `<header>.<userId or "default">`. Tabs, sessions, downloads, and profiles of other header values are invisible. Only set this behind a gateway that overwrites the header; a client that can choose its own value can impersonate any other. |
+ 
+ ## CLI and MCP Session Sharing
+ 
+diff -ruN '--exclude=node_modules' '--exclude=dist' a/src/client.ts b/src/client.ts
+--- a/src/client.ts	2026-11-28 15:47:15.606669796 -0800
++++ b/src/client.ts	2026-11-28 15:48:07.607189800 -0800
+@@ -19,6 +19,7 @@
+   ToggleDisplayResponse,
+   YouTubeTranscriptResponse
+ } from "./types.js";
++import type { UserIdNamespace } from "./user-namespace.js";
+ 
+ interface ApiErrorPayload {
+   error?: string;
+@@ -203,7 +204,9 @@
+   })
+   .passthrough();
+ 
+-const LONG_TEXT_THRESHOLD = parseInt(process.env.CAMOFOX_LONG_TEXT_THRESHOLD || "400", 10);
++const USER_AGNOSTIC_PATHS = new Set(["/health", "/presets", "/network/capabilities", "/youtube/transcript"]);
++
++const LONG_TEXT_THRESHOLD =parseInt(process.env.CAMOFOX_LONG_TEXT_THRESHOLD || "400", 10);
+ 
+ function buildLongTextEvaluateExpression(selector: string, text: string): string {
+   return `(() => {
+@@ -287,10 +290,13 @@
+ 
+   private readonly apiKey?: string;
+ 
+-  constructor(config: Config) {
++  private readonly userIdNamespace?: UserIdNamespace;
++
++  constructor(config: Config, userIdNamespace?: UserIdNamespace) {
+     this.baseUrl = config.camofoxUrl.replace(/\/$/, "");
+     this.timeout = config.timeout;
+     this.apiKey = config.apiKey;
++    this.userIdNamespace = userIdNamespace;
+   }
+ 
+   async healthCheck(): Promise<HealthResponse> {
+@@ -1041,7 +1047,50 @@
+     await this.request(path, init);
+   }
+ 
++  /**
++   * The single point every outgoing request passes through, so a tool that
++   * forgets to resolve its userId cannot reach another namespace: each userId
++   * in the query, a /sessions/:userId or /users/:userId path, or the JSON body
++   * must belong to the namespace, and user-scoped endpoints must carry one.
++   */
++  private assertUserIdsInNamespace(path: string, init: RequestInit): void {
++    const namespace = this.userIdNamespace;
++    if (!namespace) {
++      return;
++    }
++
++    const queryStart = path.indexOf("?");
++    const pathname = queryStart === -1 ? path : path.slice(0, queryStart);
++    const userIds: unknown[] = new URLSearchParams(queryStart === -1 ? "" : path.slice(queryStart + 1)).getAll("userId");
++
++    const pathUser = /^\/(?:sessions|users)\/([^/]+)/.exec(pathname);
++    if (pathUser) {
++      userIds.push(decodeURIComponent(pathUser[1]));
++    }
++
++    if (typeof init.body === "string") {
++      const body: unknown = JSON.parse(init.body);
++      if (body !== null && typeof body === "object" && "userId" in body) {
++        userIds.push(body.userId);
++      }
++    } else if (init.body !== undefined && init.body !== null) {
++      throw new AppError("INTERNAL_ERROR", `Cannot verify userId namespace for non-JSON request body to ${pathname}`);
++    }
++
++    if (userIds.length === 0 && !USER_AGNOSTIC_PATHS.has(pathname)) {
++      throw new AppError("INTERNAL_ERROR", `Refusing to call ${pathname} without a namespaced userId`);
++    }
++
++    for (const userId of userIds) {
++      if (typeof userId !== "string" || !namespace.owns(userId)) {
++        throw new AppError("INTERNAL_ERROR", `Refusing to send a userId outside the caller's namespace to ${pathname}`);
++      }
++    }
++  }
++
+   private async request(path: string, init: RequestInit & { requireApiKey?: boolean }): Promise<Response> {
++    this.assertUserIdsInNamespace(path, init);
++
+     const controller = new AbortController();
+     const timer = setTimeout(() => controller.abort(), this.timeout);
+ 
+diff -ruN '--exclude=node_modules' '--exclude=dist' a/src/config.ts b/src/config.ts
+--- a/src/config.ts	2026-11-28 15:47:15.606711969 -0800
++++ b/src/config.ts	2026-11-28 15:47:42.341657873 -0800
+@@ -70,6 +70,15 @@
+   return trimmed ? trimmed : undefined;
+ }
+ 
++function parseHeaderName(raw: string | undefined): string | undefined {
++  const trimmed = raw?.trim();
++  if (!trimmed) return undefined;
++  if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(trimmed)) {
++    throw new Error(`CAMOFOX_HTTP_USER_ID_HEADER is not a valid HTTP header name: "${trimmed}"`);
++  }
++  return trimmed;
++}
++
+ function assertHttpConfigSafe(config: Pick<Config, "transport" | "httpHost" | "httpApiKey">): void {
+   if (config.transport !== "http") {
+     return;
+@@ -217,6 +226,7 @@
+     httpRateLimit: cli.httpRateLimit ?? httpRateLimitFromEnv ?? 60,
+     httpApiKey: cli.httpApiKey ?? normalizeOptionalSecret(env.CAMOFOX_HTTP_API_KEY),
+     httpAllowedHosts: cli.httpAllowedHosts ?? parseCsvList(env.CAMOFOX_HTTP_ALLOWED_HOSTS),
++    httpUserIdHeader: parseHeaderName(env.CAMOFOX_HTTP_USER_ID_HEADER),
+     defaultViewport: parseViewportString(cli.defaultViewport ?? env.CAMOFOX_VIEWPORT)
+   };
+ 
+diff -ruN '--exclude=node_modules' '--exclude=dist' a/src/http.ts b/src/http.ts
+--- a/src/http.ts	2026-11-28 15:47:15.606759378 -0800
++++ b/src/http.ts	2026-11-28 15:48:20.819944246 -0800
+@@ -15,6 +15,7 @@
+ import { createServer } from "./server.js";
+ import { getAllTrackedTabs, removeTrackedTab, setupCleanup } from "./state.js";
+ import type { Config } from "./types.js";
++import { isValidUserIdSegment, UserIdNamespace } from "./user-namespace.js";
+ 
+ let httpServer: HttpServer | null = null;
+ let cleanupClient: CamofoxClient | null = null;
+@@ -96,6 +97,14 @@
+   });
+ }
+ 
++function sendInvalidRequest(res: any, message: string): void {
++  res.status(400).json({
++    jsonrpc: "2.0",
++    error: { code: -32600, message },
++    id: null
++  });
++}
++
+ function isDirectExecution(): boolean {
+   if (!process.argv[1]) return false;
+   return fileURLToPath(import.meta.url) === process.argv[1];
+@@ -161,8 +170,22 @@
+   app.use("/mcp", express.json());
+ 
+   app.post("/mcp", async (req: any, res: any) => {
++    let userIdNamespace: UserIdNamespace | undefined;
++    if (config.httpUserIdHeader) {
++      const headerValue: string | undefined = req.get(config.httpUserIdHeader);
++      if (!headerValue) {
++        sendInvalidRequest(res, `Missing required ${config.httpUserIdHeader} header`);
++        return;
++      }
++      if (!isValidUserIdSegment(headerValue)) {
++        sendInvalidRequest(res, `Invalid ${config.httpUserIdHeader} header: use 1-64 letters, digits, '_' or '-'`);
++        return;
++      }
++      userIdNamespace = new UserIdNamespace(headerValue);
++    }
++
+     try {
+-      const { server } = createServer(config);
++      const { server } = createServer(config, { userIdNamespace });
+       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+ 
+       res.on("close", () => {
+diff -ruN '--exclude=node_modules' '--exclude=dist' a/src/server.ts b/src/server.ts
+--- a/src/server.ts	2026-11-28 15:47:15.606951890 -0800
++++ b/src/server.ts	2026-11-28 15:47:48.898536590 -0800
+@@ -3,6 +3,7 @@
+ 
+ import { CamofoxClient } from "./client.js";
+ import type { Config } from "./types.js";
++import type { UserIdNamespace } from "./user-namespace.js";
+ import { registerBatchTools } from "./tools/batch.js";
+ import { registerHealthTools } from "./tools/health.js";
+ import { registerInteractionTools, registerPressKeyTool } from "./tools/interaction.js";
+@@ -25,17 +26,26 @@
+ export interface ToolDeps {
+   client: CamofoxClient;
+   config: Config;
++  userIdNamespace?: UserIdNamespace;
+ }
+ 
+-export function createServer(config: Config): { server: McpServer; client: CamofoxClient } {
+-  const client = new CamofoxClient(config);
++export interface CreateServerOptions {
++  userIdNamespace?: UserIdNamespace;
++}
++
++export function createServer(
++  config: Config,
++  options: CreateServerOptions = {}
++): { server: McpServer; client: CamofoxClient } {
++  const { userIdNamespace } = options;
++  const client = new CamofoxClient(config, userIdNamespace);
+ 
+   const server = new McpServer({
+     name: "camofox-mcp",
+     version: pkg.version
+   });
+ 
+-  const deps: ToolDeps = { client, config };
++  const deps: ToolDeps = { client, config, userIdNamespace };
+ 
+   registerHealthTools(server, deps);
+   registerTabsTools(server, deps);
+diff -ruN '--exclude=node_modules' '--exclude=dist' a/src/state.ts b/src/state.ts
+--- a/src/state.ts	2026-11-28 15:47:15.606984649 -0800
++++ b/src/state.ts	2026-11-28 15:47:31.573856751 -0800
+@@ -1,5 +1,6 @@
+ import { AppError } from "./errors.js";
+ import type { TabInfo } from "./types.js";
++import type { UserIdNamespace } from "./user-namespace.js";
+ 
+ function parseEnvInt(key: string, defaultVal: number, min: number): number {
+   const raw = parseInt(process.env[key] || "", 10);
+@@ -37,25 +38,30 @@
+   tabs.delete(tabId);
+ }
+ 
+-export function getTrackedTab(tabId: string): TabInfo {
++function isVisible(tab: TabInfo, namespace?: UserIdNamespace): boolean {
++  return !namespace || namespace.owns(tab.userId);
++}
++
++// A tab outside the caller's namespace is reported exactly like a missing one.
++export function getTrackedTab(tabId: string, namespace?: UserIdNamespace): TabInfo {
+   const tab = tabs.get(tabId);
+-  if (!tab) {
++  if (!tab || !isVisible(tab, namespace)) {
+     throw new AppError("TAB_NOT_FOUND", `Tab '${tabId}' is not tracked. Create or list tabs first.`);
+   }
+   tab.lastActivity = Date.now();
+   return tab;
+ }
+ 
+-export function listTrackedTabs(): Array<Pick<TabInfo, "tabId" | "url" | "createdAt">> {
+-  return Array.from(tabs.values()).map((tab) => ({
++export function listTrackedTabs(namespace?: UserIdNamespace): Array<Pick<TabInfo, "tabId" | "url" | "createdAt">> {
++  return getAllTrackedTabs(namespace).map((tab) => ({
+     tabId: tab.tabId,
+     url: tab.url,
+     createdAt: tab.createdAt
+   }));
+ }
+ 
+-export function getAllTrackedTabs(): TabInfo[] {
+-  return Array.from(tabs.values());
++export function getAllTrackedTabs(namespace?: UserIdNamespace): TabInfo[] {
++  return Array.from(tabs.values()).filter((tab) => isVisible(tab, namespace));
+ }
+ 
+ export function clearTrackedTabsByUserId(userId: string): void {
+diff -ruN '--exclude=node_modules' '--exclude=dist' a/src/__tests__/user-namespace.test.ts b/src/__tests__/user-namespace.test.ts
+--- a/src/__tests__/user-namespace.test.ts	1969-12-31 16:00:00.000000000 -0800
++++ b/src/__tests__/user-namespace.test.ts	2026-11-28 15:51:35.881265862 -0800
+@@ -0,0 +1,316 @@
++import { once } from "node:events";
++import { createServer as createHttpServer, type Server } from "node:http";
++import type { AddressInfo } from "node:net";
++
++import { Client } from "@modelcontextprotocol/sdk/client/index.js";
++import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++
++import { CamofoxClient } from "../client.js";
++import { loadConfig } from "../config.js";
++import { AppError } from "../errors.js";
++import { createMcpHttpApp } from "../http.js";
++import { createServer } from "../server.js";
++import { getAllTrackedTabs, removeTrackedTab, trackTab } from "../state.js";
++import type { Config, TabInfo } from "../types.js";
++import { resolveTabOwner, resolveUserId, UserIdNamespace } from "../user-namespace.js";
++
++const GRANT_A = "6f1c2a8e-3b4d-4c5e-9f60-7a8b9c0d1e2f";
++const GRANT_B = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
++
++function makeTab(tabId: string, userId: string): TabInfo {
++  return {
++    tabId,
++    url: "about:blank",
++    createdAt: "2026-11-28T00:00:00.000Z",
++    lastActivity: 0,
++    userId,
++    sessionKey: "session",
++    visitedUrls: [],
++    toolCalls: 0,
++    refsCount: 0
++  };
++}
++
++function parseText(result: unknown): any {
++  const content = (result as { content: Array<{ type: string; text?: string }> }).content;
++  return JSON.parse(content[0]?.text ?? "null");
++}
++
++const servers: Server[] = [];
++
++async function listen(server: Server): Promise<string> {
++  server.listen(0, "127.0.0.1");
++  servers.push(server);
++  await once(server, "listening");
++  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
++}
++
++afterEach(async () => {
++  for (const tab of getAllTrackedTabs()) {
++    removeTrackedTab(tab.tabId);
++  }
++  vi.restoreAllMocks();
++  await Promise.all(
++    servers.splice(0).map((server) => new Promise<void>((resolve) => server.close(() => resolve())))
++  );
++});
++
++describe("UserIdNamespace", () => {
++  it("qualifies a suffix and defaults it to 'default'", () => {
++    const namespace = new UserIdNamespace(GRANT_A);
++    expect(namespace.qualify("work")).toBe(`${GRANT_A}.work`);
++    expect(namespace.qualify()).toBe(`${GRANT_A}.default`);
++  });
++
++  it.each(["", "a.b", "a/b", "with space", "x".repeat(65)])("rejects invalid suffix %j", (suffix) => {
++    const namespace = new UserIdNamespace(GRANT_A);
++    expect(() => namespace.qualify(suffix)).toThrow(AppError);
++  });
++
++  it.each(["", "a.b", "x".repeat(65)])("rejects invalid namespace %j", (id) => {
++    expect(() => new UserIdNamespace(id)).toThrow(AppError);
++  });
++
++  it("does not treat a longer namespace sharing a prefix as owned", () => {
++    const namespace = new UserIdNamespace("a");
++    expect(namespace.owns("a.default")).toBe(true);
++    expect(namespace.owns("a-b.default")).toBe(false);
++    expect(namespace.owns("a")).toBe(false);
++    expect(namespace.owns("a.x.y")).toBe(false);
++  });
++
++  it("forces the caller's default user when the tracked owner is foreign", () => {
++    const scope = { config: { defaultUserId: "configured", profilesDir: "/tmp" }, userIdNamespace: new UserIdNamespace("a") };
++    expect(resolveTabOwner(scope, makeTab("t", "a-b.default"))).toBe("a.default");
++    expect(resolveTabOwner(scope, makeTab("t", "a.mine"))).toBe("a.mine");
++    expect(resolveTabOwner(scope, makeTab("t", "a-b.default"), "other")).toBe("a.other");
++  });
++
++  it("ignores the configured default user id when namespaced", () => {
++    const config = { defaultUserId: "configured", profilesDir: "/tmp" };
++    expect(resolveUserId({ config })).toBe("configured");
++    expect(resolveUserId({ config, userIdNamespace: new UserIdNamespace("a") })).toBe("a.default");
++  });
++});
++
++describe("CamofoxClient with a user ID namespace", () => {
++  function makeConfig(): Config {
++    return loadConfig([], { CAMOFOX_URL: "http://camofox.test:9377" } as NodeJS.ProcessEnv);
++  }
++
++  it.each([
++    ["query parameter", (client: CamofoxClient) => client.snapshot("tab", "other.default")],
++    ["JSON body", (client: CamofoxClient) => client.navigate("tab", "https://example.com", "default")],
++    ["session path", (client: CamofoxClient) => client.closeSession("a-b.default")],
++    ["user path", (client: CamofoxClient) => client.listUserDownloads("default")]
++  ])("refuses a userId outside the namespace in the %s", async (_where, call) => {
++    const fetchMock = vi.spyOn(globalThis, "fetch");
++    const client = new CamofoxClient(makeConfig(), new UserIdNamespace("a"));
++
++    await expect(call(client)).rejects.toThrow(/outside the caller's namespace/);
++    expect(fetchMock).not.toHaveBeenCalled();
++  });
++
++  it("refuses a user-scoped request that carries no userId", async () => {
++    const fetchMock = vi.spyOn(globalThis, "fetch");
++    const client = new CamofoxClient(makeConfig(), new UserIdNamespace("a"));
++
++    await expect(client.deleteDownload("d1", undefined as unknown as string)).rejects.toThrow(/without a namespaced userId/);
++    expect(fetchMock).not.toHaveBeenCalled();
++  });
++
++  it("allows user-agnostic endpoints and namespaced userIds", async () => {
++    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
++      new Response(JSON.stringify({ ok: true, browserConnected: true, url: "https://example.com" }), { status: 200 })
++    );
++    const client = new CamofoxClient(makeConfig(), new UserIdNamespace("a"));
++
++    await client.healthCheck();
++    await client.navigate("tab", "https://example.com", "a.default");
++    expect(fetchMock).toHaveBeenCalledTimes(2);
++  });
++});
++
++describe("tools with a user ID namespace", () => {
++  let requests: Array<{ method: string; path: string; body: any }>;
++  let config: Config;
++  let tabCounter: number;
++
++  beforeEach(async () => {
++    requests = [];
++    tabCounter = 0;
++    const owners = new Map<string, string>();
++    const fixture = createHttpServer(async (req, res) => {
++      let raw = "";
++      for await (const chunk of req) raw += chunk;
++      const body = raw ? JSON.parse(raw) : undefined;
++      requests.push({ method: req.method!, path: req.url!, body });
++      res.setHeader("content-type", "application/json");
++
++      if (req.method === "POST" && req.url === "/tabs") {
++        tabCounter += 1;
++        const tabId = `tab-${tabCounter}`;
++        owners.set(tabId, body.userId);
++        res.end(JSON.stringify({ tabId, url: body.url ?? "about:blank" }));
++        return;
++      }
++
++      const navigate = /^\/tabs\/([^/]+)\/navigate$/.exec(req.url ?? "");
++      if (navigate && owners.get(navigate[1]) === body.userId) {
++        res.end(JSON.stringify({ url: body.url }));
++        return;
++      }
++
++      res.statusCode = 404;
++      res.end(JSON.stringify({ error: "Tab not found" }));
++    });
++    const baseUrl = await listen(fixture);
++    config = loadConfig([], {
++      CAMOFOX_URL: baseUrl,
++      CAMOFOX_DEFAULT_USER_ID: "configured-default",
++      CAMOFOX_AUTO_SAVE: "false"
++    } as NodeJS.ProcessEnv);
++  });
++
++  async function connect(namespace: string): Promise<Client> {
++    const { server } = createServer(config, { userIdNamespace: new UserIdNamespace(namespace) });
++    const client = new Client({ name: `grant-${namespace}`, version: "1.0.0" });
++    const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
++    await server.connect(serverSide);
++    await client.connect(clientSide);
++    return client;
++  }
++
++  it("namespaces created tabs and defaults the suffix to 'default'", async () => {
++    const a = await connect(GRANT_A);
++
++    const created = await a.callTool({ name: "create_tab", arguments: { url: "https://example.com" } });
++    expect(created.isError).toBeFalsy();
++    expect(parseText(created)).toMatchObject({ tabId: "tab-1", userId: "default" });
++    expect(requests[0]?.body.userId).toBe(`${GRANT_A}.default`);
++
++    await a.callTool({ name: "create_tab", arguments: { userId: "work" } });
++    expect(requests[1]?.body.userId).toBe(`${GRANT_A}.work`);
++  });
++
++  it("rejects an invalid userId suffix without contacting the server", async () => {
++    const a = await connect(GRANT_A);
++
++    const result = await a.callTool({ name: "create_tab", arguments: { userId: `${GRANT_B}.default` } });
++    expect(result.isError).toBe(true);
++    expect(parseText(result)).toMatchObject({ code: "VALIDATION_ERROR" });
++    expect(requests).toHaveLength(0);
++  });
++
++  it("keeps two namespaces from listing each other's tabs", async () => {
++    const a = await connect(GRANT_A);
++    const b = await connect(GRANT_B);
++
++    await a.callTool({ name: "create_tab", arguments: {} });
++    await b.callTool({ name: "create_tab", arguments: {} });
++
++    expect(parseText(await a.callTool({ name: "list_tabs", arguments: {} })).map((tab: TabInfo) => tab.tabId)).toEqual(["tab-1"]);
++    expect(parseText(await b.callTool({ name: "list_tabs", arguments: {} })).map((tab: TabInfo) => tab.tabId)).toEqual(["tab-2"]);
++  });
++
++  it("keeps a namespace from acting on another namespace's tab", async () => {
++    const a = await connect(GRANT_A);
++    const b = await connect(GRANT_B);
++    await a.callTool({ name: "create_tab", arguments: {} });
++    const before = requests.length;
++
++    const navigate = await b.callTool({ name: "navigate", arguments: { tabId: "tab-1", url: "https://example.com" } });
++    expect(navigate.isError).toBe(true);
++    expect(parseText(navigate)).toMatchObject({ code: "TAB_NOT_FOUND" });
++
++    const extract = await b.callTool({ name: "extract_resources", arguments: { tabId: "tab-1", userId: "default", selector: "body" } });
++    expect(extract.isError).toBe(true);
++    expect(parseText(extract)).toMatchObject({ code: "TAB_NOT_FOUND" });
++
++    const close = await b.callTool({ name: "close_tab", arguments: { tabId: "tab-1" } });
++    expect(close.isError).toBe(true);
++
++    expect(requests.length).toBe(before);
++
++    const owner = await a.callTool({ name: "navigate", arguments: { tabId: "tab-1", url: "https://example.com" } });
++    expect(owner.isError).toBeFalsy();
++  });
++
++  it("hides a namespace whose id merely starts with the caller's", async () => {
++    trackTab(makeTab("tab-ab", "a-b.default"));
++    const a = await connect("a");
++
++    expect(parseText(await a.callTool({ name: "list_tabs", arguments: {} }))).toEqual([]);
++    const navigate = await a.callTool({ name: "navigate", arguments: { tabId: "tab-ab", url: "https://example.com" } });
++    expect(parseText(navigate)).toMatchObject({ code: "TAB_NOT_FOUND" });
++    expect(requests).toHaveLength(0);
++  });
++
++  it("namespaces explicit userIds for user-scoped tools", async () => {
++    const a = await connect(GRANT_A);
++
++    await a.callTool({ name: "list_downloads", arguments: {} });
++    await a.callTool({ name: "list_downloads", arguments: { userId: "work" } });
++    await a.callTool({ name: "toggle_display", arguments: { userId: "work", headless: true } });
++
++    expect(requests.map((request) => request.path)).toEqual([
++      `/users/${GRANT_A}.default/downloads?limit=50&offset=0`,
++      `/users/${GRANT_A}.work/downloads?limit=50&offset=0`,
++      `/sessions/${GRANT_A}.work/toggle-display`
++    ]);
++  });
++});
++
++describe("HTTP transport with CAMOFOX_HTTP_USER_ID_HEADER", () => {
++  const initialize = JSON.stringify({
++    jsonrpc: "2.0",
++    id: 1,
++    method: "initialize",
++    params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "1.0.0" } }
++  });
++
++  async function post(env: Record<string, string>, headers: Record<string, string> = {}): Promise<Response> {
++    const config = loadConfig([], { CAMOFOX_TRANSPORT: "http", ...env } as NodeJS.ProcessEnv);
++    const baseUrl = await listen(createHttpServer(createMcpHttpApp(config)));
++    return fetch(`${baseUrl}/mcp`, {
++      method: "POST",
++      headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...headers },
++      body: initialize
++    });
++  }
++
++  const enabled = { CAMOFOX_HTTP_USER_ID_HEADER: "X-Camofox-User-Id" };
++
++  it("rejects a request without the header", async () => {
++    const response = await post(enabled);
++    expect(response.status).toBe(400);
++    expect(await response.json()).toMatchObject({ jsonrpc: "2.0", error: { code: -32600 }, id: null });
++  });
++
++  it("rejects an empty header", async () => {
++    const response = await post(enabled, { "x-camofox-user-id": "" });
++    expect(response.status).toBe(400);
++  });
++
++  it.each(["a.b", "a b", "x".repeat(65)])("rejects invalid header value %j", async (value) => {
++    const response = await post(enabled, { "x-camofox-user-id": value });
++    expect(response.status).toBe(400);
++  });
++
++  it("accepts a valid header", async () => {
++    const response = await post(enabled, { "x-camofox-user-id": GRANT_A });
++    expect(response.status).toBe(200);
++  });
++
++  it("does not require the header when the option is unset", async () => {
++    const response = await post({});
++    expect(response.status).toBe(200);
++  });
++
++  it("rejects an invalid header name at startup", () => {
++    expect(() => loadConfig([], { CAMOFOX_HTTP_USER_ID_HEADER: "X Bad" } as NodeJS.ProcessEnv)).toThrow(
++      /CAMOFOX_HTTP_USER_ID_HEADER/
++    );
++  });
++});
+diff -ruN '--exclude=node_modules' '--exclude=dist' a/src/tools/batch.ts b/src/tools/batch.ts
+--- a/src/tools/batch.ts	2026-11-28 15:47:15.607041879 -0800
++++ b/src/tools/batch.ts	2026-11-28 15:48:28.836294899 -0800
+@@ -60,7 +60,7 @@
+           })
+           .parse(input);
+ 
+-        const tracked = getTrackedTab(parsed.tabId);
++        const tracked = getTrackedTab(parsed.tabId, deps.userIdNamespace);
+         const results: Array<{ index: number; ref?: string; selector?: string; success: boolean; error?: string }> = [];
+ 
+         for (let index = 0; index < parsed.fields.length; index += 1) {
+@@ -130,7 +130,7 @@
+           })
+           .parse(input);
+ 
+-        const tracked = getTrackedTab(parsed.tabId);
++        const tracked = getTrackedTab(parsed.tabId, deps.userIdNamespace);
+         await deps.client.smartTypeText(parsed.tabId, { ref: parsed.ref, selector: parsed.selector }, parsed.text, tracked.userId);
+         await deps.client.pressKey(parsed.tabId, parsed.key, tracked.userId);
+         incrementToolCall(parsed.tabId);
+@@ -162,7 +162,7 @@
+           })
+           .parse(input);
+ 
+-        const tracked = getTrackedTab(parsed.tabId);
++        const tracked = getTrackedTab(parsed.tabId, deps.userIdNamespace);
+         const navigation = await deps.client.navigate(parsed.tabId, parsed.url, tracked.userId);
+         await deps.client.waitForReady(parsed.tabId, tracked.userId, parsed.timeout);
+ 
+@@ -207,7 +207,7 @@
+           })
+           .parse(input);
+ 
+-        const tracked = getTrackedTab(parsed.tabId);
++        const tracked = getTrackedTab(parsed.tabId, deps.userIdNamespace);
+         await deps.client.scroll(parsed.tabId, parsed.direction, parsed.amount, tracked.userId);
+ 
+         if (parsed.waitMs > 0) {
+@@ -260,7 +260,7 @@
+           })
+           .parse(input);
+ 
+-        const tracked = getTrackedTab(parsed.tabId);
++        const tracked = getTrackedTab(parsed.tabId, deps.userIdNamespace);
+         const scrolled = await deps.client.scrollElement(parsed.tabId, {
+           selector: parsed.selector,
+           ref: parsed.ref,
+@@ -308,7 +308,7 @@
+           })
+           .parse(input);
+ 
+-        const tracked = getTrackedTab(parsed.tabId);
++        const tracked = getTrackedTab(parsed.tabId, deps.userIdNamespace);
+         const results: Array<{ index: number; ref?: string; selector?: string; success: boolean; error?: string }> = [];
+ 
+         for (let index = 0; index < parsed.clicks.length; index += 1) {
+diff -ruN '--exclude=node_modules' '--exclude=dist' a/src/tools/downloads.ts b/src/tools/downloads.ts
+--- a/src/tools/downloads.ts	2026-11-28 15:47:15.607075752 -0800
++++ b/src/tools/downloads.ts	2026-11-28 15:49:14.468942065 -0800
+@@ -4,6 +4,7 @@
+ import { binaryResult, okResult, toErrorResult } from "../errors.js";
+ import { getTrackedTab, incrementToolCall } from "../state.js";
+ import type { ToolDeps } from "../server.js";
++import { resolveTabOwner, resolveUserId } from "../user-namespace.js";
+ 
+ function toNumber(value: unknown): number | undefined {
+   if (typeof value === "number" && Number.isFinite(value)) {
+@@ -68,8 +69,8 @@
+           .parse(input);
+ 
+         if (parsed.tabId) {
+-          const tracked = getTrackedTab(parsed.tabId);
+-          const userId = parsed.userId ?? tracked.userId;
++          const tracked = getTrackedTab(parsed.tabId, deps.userIdNamespace);
++          const userId = resolveTabOwner(deps, tracked, parsed.userId);
+           const response = await deps.client.listTabDownloads(parsed.tabId, userId, {
+             status: parsed.status,
+             extension: parsed.extension,
+@@ -84,7 +85,7 @@
+           return okResult(response);
+         }
+ 
+-        const userId = parsed.userId ?? deps.config.defaultUserId;
++        const userId = resolveUserId(deps, parsed.userId);
+         const response = await deps.client.listUserDownloads(userId, {
+           status: parsed.status,
+           extension: parsed.extension,
+@@ -120,8 +121,8 @@
+           })
+           .parse(input);
+ 
+-        const userId = parsed.userId ?? deps.config.defaultUserId;
+-        const payload = await deps.client.getDownload(parsed.downloadId, userId);
++        const userId = resolveUserId(deps, parsed.userId);
++        const payload =await deps.client.getDownload(parsed.downloadId, userId);
+         const download = (payload && typeof payload === "object" && "download" in payload)
+           ? (payload as { download?: unknown }).download
+           : payload;
+@@ -210,8 +211,8 @@
+           })
+           .parse(input);
+ 
+-        const userId = parsed.userId ?? deps.config.defaultUserId;
+-        const result = await deps.client.deleteDownload(parsed.downloadId, userId);
++        const userId = resolveUserId(deps, parsed.userId);
++        const result =await deps.client.deleteDownload(parsed.downloadId, userId);
+         return okResult(result);
+       } catch (error) {
+         return toErrorResult(error);
+diff -ruN '--exclude=node_modules' '--exclude=dist' a/src/tools/extraction.ts b/src/tools/extraction.ts
+--- a/src/tools/extraction.ts	2026-11-28 15:47:15.607109105 -0800
++++ b/src/tools/extraction.ts	2026-11-28 15:49:22.251796026 -0800
+@@ -4,6 +4,7 @@
+ import { okResult, toErrorResult } from "../errors.js";
+ import { getTrackedTab, incrementToolCall } from "../state.js";
+ import type { ToolDeps } from "../server.js";
++import { resolveTabOwner } from "../user-namespace.js";
+ 
+ const structuredExtractionSchema = z
+   .record(z.string(), z.unknown())
+@@ -53,8 +54,8 @@
+           })
+           .parse(input);
+ 
+-        const tracked = getTrackedTab(parsed.tabId);
+-        const userId = parsed.userId ?? tracked.userId;
++        const tracked = getTrackedTab(parsed.tabId, deps.userIdNamespace);
++        const userId = resolveTabOwner(deps, tracked, parsed.userId);
+ 
+         const result = await deps.client.extractResources(parsed.tabId, {
+           userId,
+@@ -92,8 +93,8 @@
+           })
+           .parse(input);
+ 
+-        const tracked = getTrackedTab(parsed.tabId);
+-        const userId = parsed.userId ?? tracked.userId;
++        const tracked = getTrackedTab(parsed.tabId, deps.userIdNamespace);
++        const userId = resolveTabOwner(deps, tracked, parsed.userId);
+         const result = await deps.client.extractStructured(parsed.tabId, {
+           userId,
+           schema: parsed.schema
+@@ -145,8 +146,8 @@
+           })
+           .parse(input);
+ 
+-        const tracked = getTrackedTab(parsed.tabId);
+-        const userId = parsed.userId ?? tracked.userId;
++        const tracked = getTrackedTab(parsed.tabId, deps.userIdNamespace);
++        const userId = resolveTabOwner(deps, tracked, parsed.userId);
+ 
+         const result = await deps.client.batchDownload(parsed.tabId, {
+           userId,
+@@ -184,8 +185,8 @@
+           })
+           .parse(input);
+ 
+-        const tracked = getTrackedTab(parsed.tabId);
+-        const userId = parsed.userId ?? tracked.userId;
++        const tracked = getTrackedTab(parsed.tabId, deps.userIdNamespace);
++        const userId = resolveTabOwner(deps, tracked, parsed.userId);
+         const result = await deps.client.resolveBlobs(parsed.tabId, userId, parsed.urls);
+         incrementToolCall(parsed.tabId);
+         return okResult(result);
+diff -ruN '--exclude=node_modules' '--exclude=dist' a/src/tools/health.ts b/src/tools/health.ts
+--- a/src/tools/health.ts	2026-11-28 15:47:15.607136059 -0800
++++ b/src/tools/health.ts	2026-11-28 15:48:34.231694469 -0800
+@@ -8,7 +8,7 @@
+   server.tool("server_status", "Check CamoFox server health and browser connection. Call first to verify server is running. Returns version, browser status, and active tab count.", {}, async () => {
+     try {
+       const health = await deps.client.healthCheck();
+-      const activeTabCount = listTrackedTabs().length;
++      const activeTabCount = listTrackedTabs(deps.userIdNamespace).length;
+       const running = health.running ?? health.browserConnected ?? false;
+       const reachable = health.ok === true;
+       const browserSessionActive = health.browserConnected;
+diff -ruN '--exclude=node_modules' '--exclude=dist' a/src/tools/interaction.ts b/src/tools/interaction.ts
+--- a/src/tools/interaction.ts	2026-11-28 15:47:15.607172468 -0800
++++ b/src/tools/interaction.ts	2026-11-28 15:48:28.836516330 -0800
+@@ -27,7 +27,7 @@
+           })
+           .parse(input);
+ 
+-        const tracked = getTrackedTab(parsed.tabId);
++        const tracked = getTrackedTab(parsed.tabId, deps.userIdNamespace);
+         const result = await deps.client.click(parsed.tabId, {
+           ref: parsed.ref,
+           selector: parsed.selector
+@@ -66,7 +66,7 @@
+             message: "Either 'ref' or 'selector' is required"
+           })
+           .parse(input);
+-        const tracked = getTrackedTab(parsed.tabId);
++        const tracked = getTrackedTab(parsed.tabId, deps.userIdNamespace);
+         await deps.client.smartTypeText(parsed.tabId, { ref: parsed.ref, selector: parsed.selector }, parsed.text, tracked.userId);
+         incrementToolCall(parsed.tabId);
+         return okResult({ success: true });
+@@ -94,7 +94,7 @@
+           })
+           .parse(input);
+ 
+-        const tracked = getTrackedTab(parsed.tabId);
++        const tracked = getTrackedTab(parsed.tabId, deps.userIdNamespace);
+         await deps.client.scroll(parsed.tabId, parsed.direction, parsed.amount, tracked.userId);
+         incrementToolCall(parsed.tabId);
+         return okResult({ success: true });
+@@ -129,7 +129,7 @@
+           })
+           .parse(input);
+ 
+-        const tracked = getTrackedTab(parsed.tabId);
++        const tracked = getTrackedTab(parsed.tabId, deps.userIdNamespace);
+         const result = await deps.client.scrollElement(parsed.tabId, {
+           selector: parsed.selector,
+           ref: parsed.ref,
+@@ -170,7 +170,7 @@
+           })
+           .parse(input);
+ 
+-        const tracked = getTrackedTab(parsed.tabId);
++        const tracked = getTrackedTab(parsed.tabId, deps.userIdNamespace);
+         const result = await deps.client.evaluate(parsed.tabId, parsed.expression, tracked.userId, parsed.timeout);
+         incrementToolCall(parsed.tabId);
+ 
+@@ -228,7 +228,7 @@
+             message: "Error: provide either ref or selector"
+           })
+           .parse(input);
+-        const tracked = getTrackedTab(parsed.tabId);
++        const tracked = getTrackedTab(parsed.tabId, deps.userIdNamespace);
+         await deps.client.hover(parsed.tabId, { ref: parsed.ref, selector: parsed.selector }, tracked.userId);
+         incrementToolCall(parsed.tabId);
+         return okResult({
+@@ -257,7 +257,7 @@
+             waitForNetwork: z.boolean().optional().describe("Wait for network idle (default: true)")
+           })
+           .parse(input);
+-        const tracked = getTrackedTab(parsed.tabId);
++        const tracked = getTrackedTab(parsed.tabId, deps.userIdNamespace);
+         const result = await deps.client.waitForReady(parsed.tabId, tracked.userId, parsed.timeout, parsed.waitForNetwork);
+         incrementToolCall(parsed.tabId);
+         return okResult({
+@@ -287,7 +287,7 @@
+             key: z.string().min(1).describe("Key to press (e.g. 'Enter', 'Escape', 'Tab', 'ArrowDown')")
+           })
+           .parse(input);
+-        const tracked = getTrackedTab(parsed.tabId);
++        const tracked = getTrackedTab(parsed.tabId, deps.userIdNamespace);
+         await deps.client.pressKey(parsed.tabId, parsed.key, tracked.userId);
+         incrementToolCall(parsed.tabId);
+         return okResult({ success: true });
+diff -ruN '--exclude=node_modules' '--exclude=dist' a/src/tools/navigation.ts b/src/tools/navigation.ts
+--- a/src/tools/navigation.ts	2026-11-28 15:47:15.607204237 -0800
++++ b/src/tools/navigation.ts	2026-11-28 15:48:28.836584572 -0800
+@@ -16,7 +16,7 @@
+     async (input: unknown) => {
+       try {
+         const parsed = z.object({ tabId: z.string().min(1).describe("Tab ID from create_tab"), url: z.string().url().describe("Full URL including protocol (e.g. 'https://example.com')") }).parse(input);
+-        const tracked = getTrackedTab(parsed.tabId);
++        const tracked = getTrackedTab(parsed.tabId, deps.userIdNamespace);
+         const result = await deps.client.navigate(parsed.tabId, parsed.url, tracked.userId);
+         incrementToolCall(parsed.tabId);
+         updateTabUrl(parsed.tabId, result.url);
+@@ -36,7 +36,7 @@
+     async (input: unknown) => {
+       try {
+         const parsed = z.object({ tabId: z.string().min(1).describe("Tab ID from create_tab") }).parse(input);
+-        const tracked = getTrackedTab(parsed.tabId);
++        const tracked = getTrackedTab(parsed.tabId, deps.userIdNamespace);
+         const action = await deps.client.goBack(parsed.tabId, tracked.userId);
+         const snap = await deps.client.snapshot(parsed.tabId, tracked.userId);
+         incrementToolCall(parsed.tabId);
+@@ -62,7 +62,7 @@
+     async (input: unknown) => {
+       try {
+         const parsed = z.object({ tabId: z.string().min(1).describe("Tab ID from create_tab") }).parse(input);
+-        const tracked = getTrackedTab(parsed.tabId);
++        const tracked = getTrackedTab(parsed.tabId, deps.userIdNamespace);
+         const action = await deps.client.goForward(parsed.tabId, tracked.userId);
+         const snap = await deps.client.snapshot(parsed.tabId, tracked.userId);
+         incrementToolCall(parsed.tabId);
+@@ -88,7 +88,7 @@
+     async (input: unknown) => {
+       try {
+         const parsed = z.object({ tabId: z.string().min(1).describe("Tab ID from create_tab") }).parse(input);
+-        const tracked = getTrackedTab(parsed.tabId);
++        const tracked = getTrackedTab(parsed.tabId, deps.userIdNamespace);
+         const action = await deps.client.refresh(parsed.tabId, tracked.userId);
+         incrementToolCall(parsed.tabId);
+         if (action.url) {
+diff -ruN '--exclude=node_modules' '--exclude=dist' a/src/tools/network.ts b/src/tools/network.ts
+--- a/src/tools/network.ts	2026-11-28 15:47:15.607232811 -0800
++++ b/src/tools/network.ts	2026-11-28 15:48:57.947251545 -0800
+@@ -4,14 +4,16 @@
+ import { okResult, toErrorResult } from "../errors.js";
+ import { networkKey, networkRule } from "../network.js";
+ import type { ToolDeps } from "../server.js";
++import { resolveUserId } from "../user-namespace.js";
+ 
+ const owner = {
+   userId: z.string().max(256).refine((value) => value.trim().length > 0, "userId is required").optional(),
+   networkKey: networkKey.describe("Private, expiring key returned by create_tab. Treat it as a credential.")
+ };
+ 
+-export function registerNetworkTools(server: McpServer, { client, config }: ToolDeps): void {
+-  const ownerId = (input: { userId?: string }) => input.userId ?? config.defaultUserId;
++export function registerNetworkTools(server: McpServer, deps: ToolDeps): void {
++  const { client } = deps;
++  const ownerId = (input: { userId?: string }) => resolveUserId(deps, input.userId);
+ 
+   for (const action of ["start", "stop"] as const) {
+     server.tool(
+diff -ruN '--exclude=node_modules' '--exclude=dist' a/src/tools/observation.ts b/src/tools/observation.ts
+--- a/src/tools/observation.ts	2026-11-28 15:47:15.607263940 -0800
++++ b/src/tools/observation.ts	2026-11-28 15:48:28.836655990 -0800
+@@ -135,7 +135,7 @@
+           tabId: z.string().min(1).describe("Tab ID from create_tab"),
+           offset: z.number().optional().describe("Offset for paginating large snapshots. Use nextOffset from previous response.")
+         }).parse(input);
+-        const tracked = getTrackedTab(parsed.tabId);
++        const tracked = getTrackedTab(parsed.tabId, deps.userIdNamespace);
+         const response = await deps.client.snapshot(parsed.tabId, tracked.userId, parsed.offset);
+         incrementToolCall(parsed.tabId);
+         updateTabUrl(parsed.tabId, response.url);
+@@ -186,7 +186,7 @@
+           tabId: z.string().min(1).describe("Tab ID from create_tab"),
+           selector: z.string().min(1).optional().describe("Optional CSS selector to scope HTML extraction to a single element")
+         }).parse(input);
+-        const tracked = getTrackedTab(parsed.tabId);
++        const tracked = getTrackedTab(parsed.tabId, deps.userIdNamespace);
+         const result = await deps.client.evaluate(parsed.tabId, buildPageHtmlExpression(parsed.selector), tracked.userId);
+ 
+         if (!result.ok) {
+@@ -223,7 +223,7 @@
+           selector: z.string().min(1).describe("CSS selector to query"),
+           attribute: z.string().min(1).optional().describe("Optional attribute name to return instead of the full element payload")
+         }).parse(input);
+-        const tracked = getTrackedTab(parsed.tabId);
++        const tracked = getTrackedTab(parsed.tabId, deps.userIdNamespace);
+         const result = await deps.client.evaluate(
+           parsed.tabId,
+           buildQuerySelectorExpression(parsed.selector, parsed.attribute),
+@@ -255,7 +255,7 @@
+           tabId: z.string().min(1).describe("Tab ID from create_tab"),
+           fullPage: z.boolean().optional().default(false).describe("Capture the entire scrollable page instead of only the current viewport")
+         }).parse(input);
+-        const tracked = getTrackedTab(parsed.tabId);
++        const tracked = getTrackedTab(parsed.tabId, deps.userIdNamespace);
+         const screenshotBuffer = await deps.client.screenshot(parsed.tabId, tracked.userId, parsed.fullPage);
+         incrementToolCall(parsed.tabId);
+         return imageResult(screenshotBuffer.toString("base64"));
+@@ -284,7 +284,7 @@
+             downloadOnly: z.boolean().optional().describe("Only include links with a download attribute")
+           })
+           .parse(input);
+-        const tracked = getTrackedTab(parsed.tabId);
++        const tracked = getTrackedTab(parsed.tabId, deps.userIdNamespace);
+         const response = await deps.client.getLinksWithOptions(parsed.tabId, tracked.userId, {
+           scope: parsed.scope,
+           extension: parsed.extension,
+@@ -315,7 +315,7 @@
+             timeout: z.number().optional().describe("Timeout in ms (default: 10000)")
+           })
+           .parse(input);
+-        const tracked = getTrackedTab(parsed.tabId);
++        const tracked = getTrackedTab(parsed.tabId, deps.userIdNamespace);
+         await deps.client.waitForText(parsed.tabId, tracked.userId, parsed.text, parsed.timeout);
+         incrementToolCall(parsed.tabId);
+         return okResult({ message: `Text \"${parsed.text}\" found on page` });
+@@ -342,7 +342,7 @@
+             timeout: z.number().int().positive().optional().default(10000).describe("Timeout in ms (default: 10000)")
+           })
+           .parse(input);
+-        const tracked = getTrackedTab(parsed.tabId);
++        const tracked = getTrackedTab(parsed.tabId, deps.userIdNamespace);
+ 
+         await waitForSelector(deps, parsed.tabId, tracked.userId, parsed.selector, parsed.timeout);
+         incrementToolCall(parsed.tabId);
+diff -ruN '--exclude=node_modules' '--exclude=dist' a/src/tools/profiles.ts b/src/tools/profiles.ts
+--- a/src/tools/profiles.ts	2026-11-28 15:47:15.607313865 -0800
++++ b/src/tools/profiles.ts	2026-11-28 15:49:55.339173438 -0800
+@@ -5,6 +5,7 @@
+ import { getTrackedTab, incrementToolCall } from "../state.js";
+ import { deleteProfile, listProfiles, loadProfile, saveProfile } from "../profiles.js";
+ import type { ToolDeps } from "../server.js";
++import { profilesDirFor } from "../user-namespace.js";
+ 
+ export function registerProfileTools(server: McpServer, deps: ToolDeps): void {
+   server.tool(
+@@ -25,14 +26,15 @@
+           })
+           .parse(input);
+ 
+-        const tracked = getTrackedTab(parsed.tabId);
++        const tracked = getTrackedTab(parsed.tabId, deps.userIdNamespace);
+         incrementToolCall(parsed.tabId);
+ 
+         // Export cookies from the active tab
+         const cookies = await deps.client.exportCookies(parsed.tabId, tracked.userId);
+ 
+         // Save to disk
+-        const profile = await saveProfile(deps.config.profilesDir, parsed.profileId, tracked.userId, cookies, {
++        const profilesDir = profilesDirFor(deps);
++        const profile = await saveProfile(profilesDir, parsed.profileId, tracked.userId, cookies, {
+           description: parsed.description,
+           lastUrl: tracked.url
+         });
+@@ -41,7 +43,7 @@
+           profileId: profile.profileId,
+           cookieCount: profile.metadata.cookieCount,
+           savedAt: profile.metadata.updatedAt,
+-          path: deps.config.profilesDir
++          path: profilesDir
+         });
+       } catch (error) {
+         return toErrorResult(error);
+@@ -65,11 +67,11 @@
+           })
+           .parse(input);
+ 
+-        const tracked = getTrackedTab(parsed.tabId);
++        const tracked = getTrackedTab(parsed.tabId, deps.userIdNamespace);
+         incrementToolCall(parsed.tabId);
+ 
+         // Read profile from disk
+-        const profile = await loadProfile(deps.config.profilesDir, parsed.profileId);
++        const profile = await loadProfile(profilesDirFor(deps), parsed.profileId);
+ 
+         const userMismatch = profile.userId !== tracked.userId;
+ 
+@@ -99,9 +101,10 @@
+     {},
+     async () => {
+       try {
+-        const profiles = await listProfiles(deps.config.profilesDir);
++        const profilesDir = profilesDirFor(deps);
++        const profiles = await listProfiles(profilesDir);
+         return okResult({
+-          profilesDir: deps.config.profilesDir,
++          profilesDir,
+           count: profiles.length,
+           profiles
+         });
+@@ -125,7 +128,7 @@
+           })
+           .parse(input);
+ 
+-        await deleteProfile(deps.config.profilesDir, parsed.profileId);
++        await deleteProfile(profilesDirFor(deps), parsed.profileId);
+         return okResult({ deleted: parsed.profileId });
+       } catch (error) {
+         return toErrorResult(error);
+diff -ruN '--exclude=node_modules' '--exclude=dist' a/src/tools/search.ts b/src/tools/search.ts
+--- a/src/tools/search.ts	2026-11-28 15:47:15.607347176 -0800
++++ b/src/tools/search.ts	2026-11-28 15:48:28.836783840 -0800
+@@ -45,7 +45,7 @@
+ 
+         const engine = parsed.engine ?? "google";
+ 
+-        const tracked = getTrackedTab(parsed.tabId);
++        const tracked = getTrackedTab(parsed.tabId, deps.userIdNamespace);
+         const navigation = engine === "custom"
+           ? await deps.client.navigate(parsed.tabId, customSearchUrl(deps.config.searchUrlTemplate, parsed.query), tracked.userId)
+           : await deps.client.navigateMacro(parsed.tabId, searchMacros[engine], parsed.query, tracked.userId);
+diff -ruN '--exclude=node_modules' '--exclude=dist' a/src/tools/session.ts b/src/tools/session.ts
+--- a/src/tools/session.ts	2026-11-28 15:47:15.607377049 -0800
++++ b/src/tools/session.ts	2026-11-28 15:49:40.250457697 -0800
+@@ -5,6 +5,7 @@
+ import { clearTrackedTabsByUserId, getAllTrackedTabs, getTrackedTab, incrementToolCall } from "../state.js";
+ import { saveProfile, withAutoTimeout } from "../profiles.js";
+ import type { ToolDeps } from "../server.js";
++import { autoProfileIdFor, displayUserId, profilesDirFor, resolveUserId } from "../user-namespace.js";
+ 
+ const AUTO_PROFILE_TIMEOUT_MS = 5_000;
+ 
+@@ -38,7 +39,7 @@
+           throw new AppError("VALIDATION_ERROR", "cookies must be a JSON array");
+         }
+ 
+-        await deps.client.importCookies(parsed.userId, cookies, parsed.tabId);
++        await deps.client.importCookies(resolveUserId(deps, parsed.userId), cookies, parsed.tabId);
+         return okResult({ success: true });
+       } catch (error) {
+         return toErrorResult(error);
+@@ -55,7 +56,7 @@
+     async (input: unknown) => {
+       try {
+         const parsed = z.object({ tabId: z.string().min(1).describe("Tab ID from create_tab") }).parse(input);
+-        const tracked = getTrackedTab(parsed.tabId);
++        const tracked = getTrackedTab(parsed.tabId, deps.userIdNamespace);
+         const remoteStats = await deps.client.getStats(parsed.tabId, tracked.userId);
+         incrementToolCall(parsed.tabId);
+ 
+@@ -85,14 +86,14 @@
+             tabId: z.string().describe("Any tab ID from the session to identify the user")
+           })
+           .parse(input);
+-        const tracked = getTrackedTab(parsed.tabId);
++        const tracked = getTrackedTab(parsed.tabId, deps.userIdNamespace);
+ 
+         let autoSaved = false;
+         // Auto-save before session close (best-effort; never blocks close)
+         if (deps.config.autoSave) {
+           const saved = await withAutoTimeout(
+             (async () => {
+-              const allTabs = getAllTrackedTabs().filter((t) => t.userId === tracked.userId);
++              const allTabs = getAllTrackedTabs(deps.userIdNamespace).filter((t) => t.userId === tracked.userId);
+               const tabForExport = allTabs.find((t) => t.tabId === parsed.tabId) ?? allTabs[0];
+               if (!tabForExport) {
+                 return false;
+@@ -103,8 +104,8 @@
+                 return false;
+               }
+ 
+-              const autoProfileId = `_auto_${tracked.userId}`;
+-              await saveProfile(deps.config.profilesDir, autoProfileId, tracked.userId, cookies, {
++              const autoProfileId = autoProfileIdFor(deps, tracked.userId);
++              await saveProfile(profilesDirFor(deps), autoProfileId, tracked.userId, cookies, {
+                 description: "Auto-saved session",
+                 lastUrl: tabForExport.url
+               });
+@@ -121,7 +122,7 @@
+           clearTrackedTabsByUserId(tracked.userId);
+         }
+         return okResult({
+-          message: `Session closed. All tabs for user ${tracked.userId} have been released.`,
++          message: `Session closed. All tabs for user ${displayUserId(deps, tracked.userId)} have been released.`,
+           autoSaved
+         });
+       } catch (error) {
+@@ -150,12 +151,13 @@
+           })
+           .parse(input);
+ 
+-        const result = await deps.client.toggleDisplay(parsed.userId, parsed.headless);
++        const userId = resolveUserId(deps, parsed.userId);
++        const result = await deps.client.toggleDisplay(userId, parsed.headless);
+         if (result.tabsInvalidated !== false) {
+-          clearTrackedTabsByUserId(parsed.userId);
++          clearTrackedTabsByUserId(userId);
+         }
+ 
+-        return okResult(result);
++        return okResult(deps.userIdNamespace ? { ...result, userId: parsed.userId } : result);
+       } catch (error) {
+         return toErrorResult(error);
+       }
+diff -ruN '--exclude=node_modules' '--exclude=dist' a/src/tools/tabs.ts b/src/tools/tabs.ts
+--- a/src/tools/tabs.ts	2026-11-28 15:47:15.607408437 -0800
++++ b/src/tools/tabs.ts	2026-11-28 15:48:49.524409033 -0800
+@@ -9,6 +9,7 @@
+ import { getTrackedTab, listTrackedTabs, removeTrackedTab, trackTab } from "../state.js";
+ import type { ToolDeps } from "../server.js";
+ import type { TabInfo } from "../types.js";
++import { autoProfileIdFor, displayUserId, profilesDirFor, resolveUserId } from "../user-namespace.js";
+ import {
+   VIEWPORT_HEIGHT_MAX,
+   VIEWPORT_HEIGHT_MIN,
+@@ -96,7 +97,7 @@
+           })
+           .parse(input);
+ 
+-        const userId = parsed.userId ?? deps.config.defaultUserId;
++        const userId = resolveUserId(deps, parsed.userId);
+         const sessionKey = parsed.sessionKey ?? randomUUID();
+         const tab = await deps.client.createTab({
+           userId,
+@@ -131,10 +132,10 @@
+         // Note: This behavior is covered via E2E tests (requires a real server/client). Unit tests cover disk I/O + timeout helper.
+         let autoLoaded = false;
+         if (deps.config.autoSave) {
+-          const autoProfileId = `_auto_${tracked.userId}`;
++          const autoProfileId = autoProfileIdFor(deps, tracked.userId);
+           const autoLoadResult = await withAutoTimeout(
+             (async () => {
+-              const profile = await loadProfile(deps.config.profilesDir, autoProfileId);
++              const profile = await loadProfile(profilesDirFor(deps), autoProfileId);
+               if (profile.userId !== tracked.userId) {
+                 return false;
+               }
+@@ -156,7 +157,7 @@
+           }
+         }
+ 
+-        return okResult({ tabId: tab.tabId, url: tab.url, userId, sessionKey, preset: parsed.preset, autoLoaded, ...(tab.networkKey ? { networkKey: tab.networkKey } : {}) });
++        return okResult({ tabId: tab.tabId, url: tab.url, userId: displayUserId(deps, userId), sessionKey, preset: parsed.preset, autoLoaded, ...(tab.networkKey ? { networkKey: tab.networkKey } : {}) });
+       } catch (error) {
+         return toErrorResult(error);
+       }
+@@ -172,7 +173,7 @@
+     async (input: unknown) => {
+       try {
+         const parsed = z.object({ tabId: z.string().min(1).describe("Tab ID from create_tab") }).parse(input);
+-        const tracked = getTrackedTab(parsed.tabId);
++        const tracked = getTrackedTab(parsed.tabId, deps.userIdNamespace);
+ 
+         let autoSaved = false;
+         let autoSaveFailure: string | undefined;
+@@ -184,8 +185,8 @@
+               if (cookies.length <= 0) {
+                 return false;
+               }
+-              const autoProfileId = `_auto_${tracked.userId}`;
+-              await saveProfile(deps.config.profilesDir, autoProfileId, tracked.userId, cookies, {
++              const autoProfileId = autoProfileIdFor(deps, tracked.userId);
++              await saveProfile(profilesDirFor(deps), autoProfileId, tracked.userId, cookies, {
+                 description: "Auto-saved session",
+                 lastUrl: tracked.url
+               });
+@@ -218,7 +219,7 @@
+ 
+   server.tool("list_tabs", "List all open browser tabs with URLs and titles. Use to discover available tabs or verify tab state.", {}, async () => {
+     try {
+-      const tabs = listTrackedTabs();
++      const tabs = listTrackedTabs(deps.userIdNamespace);
+       return okResult(tabs);
+     } catch (error) {
+       return toErrorResult(error);
+diff -ruN '--exclude=node_modules' '--exclude=dist' a/src/types.ts b/src/types.ts
+--- a/src/types.ts	2026-11-28 15:47:15.607461754 -0800
++++ b/src/types.ts	2026-11-28 15:47:35.894776989 -0800
+@@ -14,6 +14,7 @@
+   httpRateLimit: number;
+   httpApiKey?: string;
+   httpAllowedHosts?: string[];
++  httpUserIdHeader?: string;
+   defaultViewport?: { width: number; height: number };
+ }
+ 
+diff -ruN '--exclude=node_modules' '--exclude=dist' a/src/user-namespace.ts b/src/user-namespace.ts
+--- a/src/user-namespace.ts	1969-12-31 16:00:00.000000000 -0800
++++ b/src/user-namespace.ts	2026-11-28 15:47:04.763386100 -0800
+@@ -0,0 +1,92 @@
++import { join } from "node:path";
++
++import { AppError } from "./errors.js";
++import type { Config, TabInfo } from "./types.js";
++
++const USER_ID_SEGMENT = /^[A-Za-z0-9_-]{1,64}$/;
++const DEFAULT_SUFFIX = "default";
++
++export function isValidUserIdSegment(value: string): boolean {
++  return USER_ID_SEGMENT.test(value);
++}
++
++/**
++ * Confines every userId sent to the CamoFox server to `<id>.<suffix>`.
++ * Used by the HTTP transport when CAMOFOX_HTTP_USER_ID_HEADER is set, so that
++ * callers identified by a trusted gateway header cannot reach each other's
++ * sessions, tabs, downloads, or profiles.
++ */
++export class UserIdNamespace {
++  readonly prefix: string;
++
++  constructor(readonly id: string) {
++    if (!isValidUserIdSegment(id)) {
++      throw new AppError("VALIDATION_ERROR", "Invalid user ID namespace: use 1-64 letters, digits, '_' or '-'");
++    }
++    this.prefix = `${id}.`;
++  }
++
++  qualify(suffix: string = DEFAULT_SUFFIX): string {
++    if (!isValidUserIdSegment(suffix)) {
++      throw new AppError(
++        "VALIDATION_ERROR",
++        `Invalid userId "${suffix}": use 1-64 letters, digits, '_' or '-'`
++      );
++    }
++    return this.prefix + suffix;
++  }
++
++  // The trailing '.' in the prefix matters: namespace "a" must not own "a-b.x".
++  owns(userId: string): boolean {
++    return userId.startsWith(this.prefix) && isValidUserIdSegment(userId.slice(this.prefix.length));
++  }
++
++  localPart(userId: string): string {
++    if (!this.owns(userId)) {
++      throw new AppError("INTERNAL_ERROR", "userId is outside the caller's namespace");
++    }
++    return userId.slice(this.prefix.length);
++  }
++}
++
++export interface UserScope {
++  config: Pick<Config, "defaultUserId" | "profilesDir">;
++  userIdNamespace?: UserIdNamespace;
++}
++
++export function resolveUserId(scope: UserScope, userId?: string): string {
++  if (!scope.userIdNamespace) {
++    return userId ?? scope.config.defaultUserId;
++  }
++  return scope.userIdNamespace.qualify(userId);
++}
++
++/**
++ * The userId to act on an existing tab with. A tracked owner outside the
++ * caller's namespace is replaced by the caller's default user, so the
++ * CamoFox server rejects the request instead of acting on another user's tab.
++ */
++export function resolveTabOwner(scope: UserScope, tab: TabInfo, userId?: string): string {
++  const namespace = scope.userIdNamespace;
++  if (!namespace) {
++    return userId ?? tab.userId;
++  }
++  if (userId !== undefined) {
++    return namespace.qualify(userId);
++  }
++  return namespace.owns(tab.userId) ? tab.userId : namespace.qualify();
++}
++
++export function displayUserId(scope: UserScope, userId: string): string {
++  return scope.userIdNamespace ? scope.userIdNamespace.localPart(userId) : userId;
++}
++
++export function profilesDirFor(scope: UserScope): string {
++  return scope.userIdNamespace
++    ? join(scope.config.profilesDir, scope.userIdNamespace.id)
++    : scope.config.profilesDir;
++}
++
++export function autoProfileIdFor(scope: UserScope, userId: string): string {
++  return `_auto_${displayUserId(scope, userId)}`;
++}
