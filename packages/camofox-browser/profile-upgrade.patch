@@ -1,0 +1,144 @@
+diff -ruN a/src/services/context-pool.ts b/src/services/context-pool.ts
+--- a/src/services/context-pool.ts	2026-11-29 17:32:20.256599888 -0800
++++ b/src/services/context-pool.ts	2026-11-29 18:35:47.509824912 -0800
+@@ -13,6 +13,7 @@
+ import { type Fingerprint } from 'fingerprint-generator';
+ import { firefox, type BrowserContext, type BrowserContextOptions } from 'playwright-core';
+ 
++import { compareCamoufoxVersions } from '../utils/camoufox-version';
+ import { loadConfig } from '../utils/config';
+ import { assertBrowserPlatformSupported, getHostArchitecture, getHostOS } from '../utils/platform-support';
+ import { resolveProfileDirForProfileKey } from '../utils/profile-path';
+@@ -478,9 +479,27 @@
+ 					);
+ 				}
+ 				if (compat.camoufoxVersion !== currentVersion) {
+-					throw new Error(
+-						`Profile for user "${userId}" was created with Camoufox ${compat.camoufoxVersion}, but the current version is ${currentVersion}. Delete the profile directory to reset: ${profileDir}`,
+-					);
++					// Firefox migrates a profile forward on its own, and camoufox-js
++					// rewrites the persisted fingerprint's Firefox version at every
++					// launch, so an upgrade keeps cookies and identity consistent.
++					// Opening a profile with an older engine is what Firefox cannot do.
++					const order = compareCamoufoxVersions(compat.camoufoxVersion, currentVersion);
++					if (!CONFIG.profileUpgrade || order === null || order > 0) {
++						const hint = order !== null && order < 0 ? ' Set CAMOFOX_PROFILE_UPGRADE=true to upgrade it in place, or delete' : ' Delete';
++						throw new Error(
++							`Profile for user "${userId}" was created with Camoufox ${compat.camoufoxVersion}, but the current version is ${currentVersion}.${hint} the profile directory to reset: ${profileDir}`,
++						);
++					}
++					writeVersionedSidecar(compatPath, 1, {
++						camoufoxVersion: currentVersion,
++						createdAt: compat.createdAt,
++					});
++					log('info', 'upgraded profile to the installed Camoufox version', {
++						userId,
++						profileDir,
++						from: compat.camoufoxVersion,
++						to: currentVersion,
++					});
+ 				}
+ 			} else {
+ 				writeVersionedSidecar(compatPath, 1, {
+diff -ruN a/src/utils/camoufox-version.ts b/src/utils/camoufox-version.ts
+--- a/src/utils/camoufox-version.ts	1969-12-31 16:00:00.000000000 -0800
++++ b/src/utils/camoufox-version.ts	2026-11-29 18:35:31.260150400 -0800
+@@ -0,0 +1,17 @@
++const CAMOUFOX_VERSION_RE = /^(\d+)\.(\d+)\.(\d+)(?:-[a-z]+\.(\d+))?$/;
++
++/**
++ * Orders two Camoufox version strings such as "152.0.4-beta.30". Returns a
++ * negative number when a is older, positive when newer, 0 when equal, and null
++ * when either cannot be parsed, so callers can fail closed.
++ */
++export function compareCamoufoxVersions(a: string, b: string): number | null {
++	const pa = CAMOUFOX_VERSION_RE.exec(a);
++	const pb = CAMOUFOX_VERSION_RE.exec(b);
++	if (!pa || !pb) return null;
++	for (let i = 1; i <= 4; i++) {
++		const diff = Number(pa[i] ?? 0) - Number(pb[i] ?? 0);
++		if (diff !== 0) return diff;
++	}
++	return 0;
++}
+diff -ruN a/src/utils/config.ts b/src/utils/config.ts
+--- a/src/utils/config.ts	2026-11-29 17:30:16.676021546 -0800
++++ b/src/utils/config.ts	2026-11-29 18:35:27.454226639 -0800
+@@ -42,6 +42,7 @@
+   CAMOFOX_CONSOLE_BUFFER_SIZE?: string;
+   CAMOFOX_COOKIES_DIR?: string;
+   CAMOFOX_PROFILES_DIR?: string;
++  CAMOFOX_PROFILE_UPGRADE?: string;
+   CAMOFOX_DOWNLOADS_DIR?: string;
+   CAMOFOX_ADDONS_DIR?: string;
+   CAMOFOX_DOWNLOAD_TTL_MS?: string;
+@@ -105,6 +106,7 @@
+   allowPrivateNetworkTargets: boolean;
+   cookiesDir: string;
+   profilesDir: string;
++  profileUpgrade: boolean;
+   downloadsDir: string;
+   addonsDir: string;
+   downloadTtlMs: number;
+@@ -160,6 +162,7 @@
+   CAMOFOX_CONSOLE_BUFFER_SIZE?: string;
+   CAMOFOX_COOKIES_DIR?: string;
+   CAMOFOX_PROFILES_DIR?: string;
++  CAMOFOX_PROFILE_UPGRADE?: string;
+   CAMOFOX_DOWNLOADS_DIR?: string;
+   CAMOFOX_ADDONS_DIR?: string;
+   CAMOFOX_DOWNLOAD_TTL_MS?: string;
+@@ -353,6 +356,7 @@
+   }
+ 
+   const addonsDir = env.CAMOFOX_ADDONS_DIR || join(os.homedir(), '.camofox', 'addons');
++  const profileUpgrade = parseOptionalBoolean(env.CAMOFOX_PROFILE_UPGRADE) ?? false;
+ 
+   // Ensure required directories exist (safe/recursive).
+   mkdirSync(cookiesDir, { recursive: true });
+@@ -430,6 +434,7 @@
+     allowPrivateNetworkTargets,
+     cookiesDir,
+     profilesDir,
++    profileUpgrade,
+     downloadsDir,
+     addonsDir,
+     downloadTtlMs,
+@@ -493,6 +498,7 @@
+       CAMOFOX_CONSOLE_BUFFER_SIZE: env.CAMOFOX_CONSOLE_BUFFER_SIZE,
+       CAMOFOX_COOKIES_DIR: env.CAMOFOX_COOKIES_DIR,
+       CAMOFOX_PROFILES_DIR: env.CAMOFOX_PROFILES_DIR,
++      CAMOFOX_PROFILE_UPGRADE: env.CAMOFOX_PROFILE_UPGRADE,
+       CAMOFOX_DOWNLOADS_DIR: env.CAMOFOX_DOWNLOADS_DIR,
+       CAMOFOX_ADDONS_DIR: env.CAMOFOX_ADDONS_DIR,
+       CAMOFOX_DOWNLOAD_TTL_MS: env.CAMOFOX_DOWNLOAD_TTL_MS,
+diff -ruN a/tests/unit/camoufox-version.test.js b/tests/unit/camoufox-version.test.js
+--- a/tests/unit/camoufox-version.test.js	1969-12-31 16:00:00.000000000 -0800
++++ b/tests/unit/camoufox-version.test.js	2026-11-29 18:35:52.884717258 -0800
+@@ -0,0 +1,26 @@
++const { compareCamoufoxVersions } = require('../../dist/src/utils/camoufox-version');
++
++describe('compareCamoufoxVersions', () => {
++	test('orders by Firefox version before release number', () => {
++		expect(compareCamoufoxVersions('152.0.4-beta.30', '158.0.1-beta.41')).toBeLessThan(0);
++		expect(compareCamoufoxVersions('158.0.1-beta.41', '152.0.4-beta.30')).toBeGreaterThan(0);
++	});
++
++	test('orders by release number within one Firefox version', () => {
++		expect(compareCamoufoxVersions('158.0.1-beta.40', '158.0.1-beta.41')).toBeLessThan(0);
++	});
++
++	test('compares numerically, not lexically', () => {
++		expect(compareCamoufoxVersions('99.0.0-beta.9', '100.0.0-beta.1')).toBeLessThan(0);
++		expect(compareCamoufoxVersions('158.0.1-beta.9', '158.0.1-beta.10')).toBeLessThan(0);
++	});
++
++	test('treats identical versions as equal', () => {
++		expect(compareCamoufoxVersions('158.0.1-beta.41', '158.0.1-beta.41')).toBe(0);
++	});
++
++	test('returns null for unparseable versions so callers fail closed', () => {
++		expect(compareCamoufoxVersions('unknown', '158.0.1-beta.41')).toBeNull();
++		expect(compareCamoufoxVersions('158.0.1-beta.41', '')).toBeNull();
++	});
++});

@@ -9,6 +9,7 @@
   x11vnc,
   python3Packages,
   novnc,
+  libglvnd,
   # A Camoufox bundle with version.json, properties.json and fontconfig/ beside
   # its executable, e.g. camoufox-bin from github:maximoffua/camoufox-nix. It
   # is left to the consumer, who passes it with override or points
@@ -50,6 +51,8 @@ in
       ./youtube.patch
       # CAMOFOX_BLOCK_WEBRTC, for when a proxy cannot carry WebRTC's UDP.
       ./webrtc.patch
+      # CAMOFOX_PROFILE_UPGRADE, so a Camoufox bump keeps existing profiles.
+      ./profile-upgrade.patch
     ];
 
     # The postinstall downloads Camoufox; swagger-ui-dist's pulls in Scarf
@@ -86,6 +89,9 @@ in
       mkdir -p $app
       cp -r package.json openclaw.plugin.json bin dist node_modules $app/
 
+      # libglvnd goes on LD_LIBRARY_PATH because Camoufox's libxul dlopens
+      # libEGL.so.1 by name and only its launcher has libglvnd in its RPATH;
+      # without it WebGL never starts.
       makeWrapper ${lib.getExe nodejs} $out/bin/camofox-browser \
         --add-flags $app/bin/camofox-browser.js \
         ${
@@ -96,7 +102,8 @@ in
         else "--run ${lib.escapeShellArg ''[ -n "''${CAMOUFOX_INSTALL_DIR:-}" ] || { echo "camofox-browser: set CAMOUFOX_INSTALL_DIR or override the package's camoufox argument" >&2; exit 1; }''}"
       } \
         --set-default CAMOFOX_NOVNC_PATH ${novnc}/share/webapps/novnc \
-        --prefix PATH : ${lib.makeBinPath [xorg-server x11vnc python3Packages.websockify]}
+        --prefix PATH : ${lib.makeBinPath [xorg-server x11vnc python3Packages.websockify]} \
+        --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath [libglvnd]}
 
       runHook postInstall
     '';
