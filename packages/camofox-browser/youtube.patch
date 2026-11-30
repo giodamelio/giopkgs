@@ -1,0 +1,90 @@
+diff -ruN a/src/routes/core.ts b/src/routes/core.ts
+--- a/src/routes/core.ts	2026-11-29 17:19:17.369733630 -0800
++++ b/src/routes/core.ts	2026-11-29 17:25:51.110179066 -0800
+@@ -21,6 +21,7 @@
+ import { recordNavSuccess } from '../services/health';
+ import { handleNavFailure } from '../services/nav-recovery';
+ import { startVnc, stopVnc } from '../services/vnc';
++import { browserTranscript, extractVideoId, hasYtDlp, INTERNAL_TRANSCRIPT_USER_ID, ytDlpTranscript } from '../services/youtube';
+ import {
+ 	MAX_TABS_PER_SESSION,
+ 	acquireFirstCreateMutex,
+@@ -1761,6 +1762,78 @@
+ 	}
+ });
+ 
++// Restored from v1.8.0; it was dropped in the v1.8.1 rewrite of this file,
++// while camofox-mcp's youtube_transcript tool still calls it.
++router.post('/youtube/transcript', async (req: Request<unknown, unknown, { url?: unknown; languages?: unknown; userId?: unknown }>, res: Response) => {
++	if (CONFIG.apiKey && !isAuthorizedWithApiKey(req as unknown as Request, CONFIG.apiKey)) {
++		return res.status(403).json({ error: 'Forbidden' });
++	}
++	const reqId = req.reqId || crypto.randomUUID().slice(0, 8);
++	const { url, languages } = req.body;
++	const userId = typeof req.body.userId === 'string' && req.body.userId.trim().length > 0
++		? req.body.userId
++		: INTERNAL_TRANSCRIPT_USER_ID;
++
++	if (!url || typeof url !== 'string') {
++		return res.status(400).json({ ok: false, error: 'url is required' });
++	}
++
++	const videoId = extractVideoId(url);
++	if (!videoId) {
++		return res.status(400).json({ ok: false, error: 'Invalid YouTube URL' });
++	}
++
++	const preferredLanguages = Array.isArray(languages)
++		? languages.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
++		: [];
++	const lang = preferredLanguages[0] || 'en';
++
++	try {
++		const result = await withUserLimit(userId, CONFIG.maxConcurrentPerUser, async () => {
++			if (hasYtDlp()) {
++				try {
++					return await ytDlpTranscript(reqId, url, videoId, lang, CONFIG.ytDlpTimeoutMs);
++				} catch (err: any) {
++					const stderr = err?.stderr ? ` stderr: ${String(err.stderr).slice(0, 200)}` : '';
++					const message = err instanceof Error ? err.message : String(err);
++					log('warn', 'yt-dlp transcript failed, using browser fallback', {
++						reqId,
++						videoId,
++						url,
++						error: `${message}${stderr}`,
++					});
++					return await browserTranscript(reqId, url, videoId, lang, contextPool, CONFIG.ytBrowserTimeoutMs);
++				}
++			}
++			return await browserTranscript(reqId, url, videoId, lang, contextPool, CONFIG.ytBrowserTimeoutMs);
++		});
++
++		log('info', 'youtube transcript extracted', {
++			reqId,
++			videoId,
++			url,
++			language: result.language,
++			words: result.total_words,
++		});
++		return res.json(result);
++	} catch (err) {
++		const message = err instanceof Error ? err.message : String(err);
++		log('error', 'youtube transcript failed', {
++			reqId,
++			videoId,
++			url,
++			error: message,
++		});
++		return res.status(500).json({
++			status: 'error',
++			code: 500,
++			message: safeError(err),
++			video_url: url,
++			video_id: videoId,
++		});
++	}
++});
++
+ router.post('/tabs/:tabId/trace/start', async (req, res) => {
+ 	try {
+ 		if (CONFIG.apiKey && !isAuthorizedWithApiKey(req as unknown as Request, CONFIG.apiKey)) {

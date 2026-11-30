@@ -1,0 +1,64 @@
+diff -ruN a/src/services/context-pool.ts b/src/services/context-pool.ts
+--- a/src/services/context-pool.ts	2026-11-29 17:32:11.074196871 -0800
++++ b/src/services/context-pool.ts	2026-11-29 17:32:20.256599888 -0800
+@@ -598,6 +598,9 @@
+ 				...(CONFIG.fingerprintDefaults.allowWebgl !== undefined
+ 					? { allow_webgl: CONFIG.fingerprintDefaults.allowWebgl }
+ 					: {}),
++				...(CONFIG.fingerprintDefaults.blockWebrtc !== undefined
++					? { block_webrtc: CONFIG.fingerprintDefaults.blockWebrtc }
++					: {}),
+ 				enable_cache: true,
+ 				proxy: proxy ?? undefined,
+ 				geoip: !!proxy,
+diff -ruN a/src/utils/config.ts b/src/utils/config.ts
+--- a/src/utils/config.ts	2026-11-29 17:25:37.138643968 -0800
++++ b/src/utils/config.ts	2026-11-29 17:30:16.676021546 -0800
+@@ -19,6 +19,7 @@
+ export interface FingerprintDefaults {
+   os?: 'windows' | 'macos' | 'linux' | Array<'windows' | 'macos' | 'linux'>;
+   allowWebgl?: boolean;
++  blockWebrtc?: boolean;
+   screen?: { width: number; height: number };
+   humanize?: boolean;
+ }
+@@ -84,6 +85,7 @@
+   CAMOFOX_EVAL_EXTENDED_RATE_LIMIT_WINDOW_MS?: string;
+   CAMOFOX_OS?: string;
+   CAMOFOX_ALLOW_WEBGL?: string;
++  CAMOFOX_BLOCK_WEBRTC?: string;
+   CAMOFOX_SCREEN_WIDTH?: string;
+   CAMOFOX_SCREEN_HEIGHT?: string;
+   CAMOFOX_HUMANIZE?: string;
+@@ -203,6 +205,7 @@
+   CAMOFOX_EVAL_EXTENDED_RATE_LIMIT_WINDOW_MS?: string;
+   CAMOFOX_OS?: string;
+   CAMOFOX_ALLOW_WEBGL?: string;
++  CAMOFOX_BLOCK_WEBRTC?: string;
+   CAMOFOX_SCREEN_WIDTH?: string;
+   CAMOFOX_SCREEN_HEIGHT?: string;
+   CAMOFOX_HUMANIZE?: string;
+@@ -380,6 +383,7 @@
+ 
+   const fingerprintOs = parseFingerprintOs(env.CAMOFOX_OS);
+   const fingerprintAllowWebgl = parseOptionalBoolean(env.CAMOFOX_ALLOW_WEBGL) ?? undefined;
++  const fingerprintBlockWebrtc = parseOptionalBoolean(env.CAMOFOX_BLOCK_WEBRTC) ?? undefined;
+   const fingerprintHumanize = parseOptionalBoolean(env.CAMOFOX_HUMANIZE) ?? undefined;
+   const fingerprintScreenWidth = parseOptionalPositiveInt(env.CAMOFOX_SCREEN_WIDTH, 'CAMOFOX_SCREEN_WIDTH');
+   const fingerprintScreenHeight = parseOptionalPositiveInt(env.CAMOFOX_SCREEN_HEIGHT, 'CAMOFOX_SCREEN_HEIGHT');
+@@ -387,6 +391,7 @@
+   const fingerprintDefaults: FingerprintDefaults = {};
+   if (fingerprintOs !== undefined) fingerprintDefaults.os = fingerprintOs;
+   if (fingerprintAllowWebgl !== undefined) fingerprintDefaults.allowWebgl = fingerprintAllowWebgl;
++  if (fingerprintBlockWebrtc !== undefined) fingerprintDefaults.blockWebrtc = fingerprintBlockWebrtc;
+   if (fingerprintHumanize !== undefined) fingerprintDefaults.humanize = fingerprintHumanize;
+   if (fingerprintScreenWidth !== undefined && fingerprintScreenHeight !== undefined) {
+     fingerprintDefaults.screen = { width: fingerprintScreenWidth, height: fingerprintScreenHeight };
+@@ -530,6 +535,7 @@
+       CAMOFOX_EVAL_EXTENDED_RATE_LIMIT_WINDOW_MS: env.CAMOFOX_EVAL_EXTENDED_RATE_LIMIT_WINDOW_MS,
+       CAMOFOX_OS: env.CAMOFOX_OS,
+       CAMOFOX_ALLOW_WEBGL: env.CAMOFOX_ALLOW_WEBGL,
++      CAMOFOX_BLOCK_WEBRTC: env.CAMOFOX_BLOCK_WEBRTC,
+       CAMOFOX_SCREEN_WIDTH: env.CAMOFOX_SCREEN_WIDTH,
+       CAMOFOX_SCREEN_HEIGHT: env.CAMOFOX_SCREEN_HEIGHT,
+       CAMOFOX_HUMANIZE: env.CAMOFOX_HUMANIZE,

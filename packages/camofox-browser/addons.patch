@@ -1,0 +1,193 @@
+diff -ruN a/src/services/addons.ts b/src/services/addons.ts
+--- a/src/services/addons.ts	1969-12-31 16:00:00.000000000 -0800
++++ b/src/services/addons.ts	2026-11-29 17:31:32.036546091 -0800
+@@ -0,0 +1,41 @@
++import path from 'node:path';
++import fs from 'node:fs';
++import crypto from 'node:crypto';
++
++import { DefaultAddons, downloadAndExtract } from 'camoufox-js/dist/addons.js';
++
++import { log } from '../middleware/logging';
++
++// camoufox-js would download its default addons into CAMOUFOX_INSTALL_DIR,
++// which is read-only when the browser comes from a package. They go into the
++// writable addons dir instead, beside any addons placed there by hand.
++export async function resolveAddons(addonsDir: string): Promise<{ addons: string[]; exclude_addons: (keyof typeof DefaultAddons)[] }> {
++	for (const [name, url] of Object.entries(DefaultAddons)) {
++		const dest = path.join(addonsDir, name);
++		if (fs.existsSync(dest)) continue;
++		// Extract beside the destination and rename, so a concurrent launch never
++		// sees a half-extracted addon.
++		const staging = path.join(addonsDir, `.${name}-${crypto.randomUUID()}`);
++		try {
++			await downloadAndExtract(url, staging, name);
++			fs.renameSync(staging, dest);
++			log('info', 'downloaded default addon', { name, dest });
++		} catch (err) {
++			fs.rmSync(staging, { recursive: true, force: true });
++			if (!fs.existsSync(dest)) {
++				log('error', 'default addon download failed', { name, error: String(err) });
++			}
++		}
++	}
++
++	const addons: string[] = [];
++	for (const entry of fs.readdirSync(addonsDir, { withFileTypes: true })) {
++		if (entry.name.startsWith('.')) continue;
++		if (!entry.isDirectory()) {
++			log('warn', 'ignoring addons dir entry that is not an extracted addon directory', { entry: entry.name });
++			continue;
++		}
++		addons.push(path.join(addonsDir, entry.name));
++	}
++	return { addons, exclude_addons: Object.keys(DefaultAddons) as (keyof typeof DefaultAddons)[] };
++}
+diff -ruN a/src/services/context-pool.ts b/src/services/context-pool.ts
+--- a/src/services/context-pool.ts	2026-11-28 15:44:48.005325101 -0800
++++ b/src/services/context-pool.ts	2026-11-29 17:31:41.999350723 -0800
+@@ -18,6 +18,7 @@
+ import { resolveProfileDirForProfileKey } from '../utils/profile-path';
+ import { readVersionedSidecar, writeVersionedSidecar } from '../utils/sidecar-version';
+ import { log } from '../middleware/logging';
++import { resolveAddons } from './addons';
+ 
+ import type { ResolvedProxyConfig } from '../types';
+ 
+@@ -601,6 +602,7 @@
+ 				proxy: proxy ?? undefined,
+ 				geoip: !!proxy,
+ 				fingerprint,
++				...(await resolveAddons(CONFIG.addonsDir)),
+ 			});
+ 
+ 			const persistentOptions: PersistentContextOptions = {
+diff -ruN a/src/utils/config.ts b/src/utils/config.ts
+--- a/src/utils/config.ts	2026-11-28 15:45:37.554152911 -0800
++++ b/src/utils/config.ts	2026-11-29 17:20:00.746090370 -0800
+@@ -42,6 +42,7 @@
+   CAMOFOX_COOKIES_DIR?: string;
+   CAMOFOX_PROFILES_DIR?: string;
+   CAMOFOX_DOWNLOADS_DIR?: string;
++  CAMOFOX_ADDONS_DIR?: string;
+   CAMOFOX_DOWNLOAD_TTL_MS?: string;
+   CAMOFOX_MAX_DOWNLOAD_SIZE_MB?: string;
+   CAMOFOX_IDLE_TIMEOUT_MS?: string;
+@@ -103,6 +104,7 @@
+   cookiesDir: string;
+   profilesDir: string;
+   downloadsDir: string;
++  addonsDir: string;
+   downloadTtlMs: number;
+   maxDownloadSizeMb: number;
+   maxBatchConcurrency: number;
+@@ -157,6 +159,7 @@
+   CAMOFOX_COOKIES_DIR?: string;
+   CAMOFOX_PROFILES_DIR?: string;
+   CAMOFOX_DOWNLOADS_DIR?: string;
++  CAMOFOX_ADDONS_DIR?: string;
+   CAMOFOX_DOWNLOAD_TTL_MS?: string;
+   CAMOFOX_MAX_DOWNLOAD_SIZE_MB?: string;
+   CAMOFOX_IDLE_TIMEOUT_MS?: string;
+@@ -346,10 +349,13 @@
+     throw new Error('CAMOFOX_DOWNLOADS_DIR must be a non-empty string');
+   }
+ 
++  const addonsDir = env.CAMOFOX_ADDONS_DIR || join(os.homedir(), '.camofox', 'addons');
++
+   // Ensure required directories exist (safe/recursive).
+   mkdirSync(cookiesDir, { recursive: true });
+   mkdirSync(profilesDir, { recursive: true });
+   mkdirSync(downloadsDir, { recursive: true });
++  mkdirSync(addonsDir, { recursive: true });
+ 
+   const handlerTimeoutMs = parsePositiveIntOrDefault(env.HANDLER_TIMEOUT_MS, 30000);
+   const maxConcurrentPerUser = parsePositiveIntOrDefault(env.MAX_CONCURRENT_PER_USER, 3);
+@@ -420,6 +426,7 @@
+     cookiesDir,
+     profilesDir,
+     downloadsDir,
++    addonsDir,
+     downloadTtlMs,
+     maxDownloadSizeMb,
+     maxBatchConcurrency,
+@@ -482,6 +489,7 @@
+       CAMOFOX_COOKIES_DIR: env.CAMOFOX_COOKIES_DIR,
+       CAMOFOX_PROFILES_DIR: env.CAMOFOX_PROFILES_DIR,
+       CAMOFOX_DOWNLOADS_DIR: env.CAMOFOX_DOWNLOADS_DIR,
++      CAMOFOX_ADDONS_DIR: env.CAMOFOX_ADDONS_DIR,
+       CAMOFOX_DOWNLOAD_TTL_MS: env.CAMOFOX_DOWNLOAD_TTL_MS,
+       CAMOFOX_MAX_DOWNLOAD_SIZE_MB: env.CAMOFOX_MAX_DOWNLOAD_SIZE_MB,
+       CAMOFOX_IDLE_TIMEOUT_MS: env.CAMOFOX_IDLE_TIMEOUT_MS,
+diff -ruN a/tests/unit/context-pool-fingerprint-env.test.js b/tests/unit/context-pool-fingerprint-env.test.js
+--- a/tests/unit/context-pool-fingerprint-env.test.js	2026-11-28 15:44:48.006540617 -0800
++++ b/tests/unit/context-pool-fingerprint-env.test.js	2026-11-29 17:31:53.626122638 -0800
+@@ -42,6 +42,8 @@
+   launchOptions: (...args) => mockLaunchOptions(...args),
+ }));
+ 
++jest.mock('../../dist/src/services/addons', () => ({ resolveAddons: jest.fn(async () => ({})) }));
++
+ jest.mock('camoufox-js/dist/fingerprints.js', () => ({
+   generateFingerprint: (...args) => mockGenerateFingerprint(...args),
+ }));
+diff -ruN a/tests/unit/context-pool-proxy-geo.test.js b/tests/unit/context-pool-proxy-geo.test.js
+--- a/tests/unit/context-pool-proxy-geo.test.js	2026-11-28 15:44:48.006568244 -0800
++++ b/tests/unit/context-pool-proxy-geo.test.js	2026-11-29 17:31:56.048075116 -0800
+@@ -30,6 +30,8 @@
+   launchOptions: jest.fn(() => Promise.resolve({})),
+ }));
+ 
++jest.mock('../../dist/src/services/addons', () => ({ resolveAddons: jest.fn(async () => ({})) }));
++
+ jest.mock('camoufox-js/dist/fingerprints.js', () => ({
+   generateFingerprint: jest.fn(() => ({})),
+ }));
+diff -ruN a/tests/unit/context-pool-session-teardown.test.js b/tests/unit/context-pool-session-teardown.test.js
+--- a/tests/unit/context-pool-session-teardown.test.js	2026-11-28 15:44:48.006586829 -0800
++++ b/tests/unit/context-pool-session-teardown.test.js	2026-11-29 17:31:58.265031611 -0800
+@@ -17,6 +17,8 @@
+ jest.mock('camoufox-js', () => ({
+   launchOptions: jest.fn(() => Promise.resolve({})),
+ }));
++jest.mock('../../dist/src/services/addons', () => ({ resolveAddons: jest.fn(async () => ({})) }));
++
+ jest.mock('camoufox-js/dist/fingerprints.js', () => ({
+   generateFingerprint: jest.fn(() => ({})),
+ }));
+diff -ruN a/tests/unit/context-pool-unknown-version.test.js b/tests/unit/context-pool-unknown-version.test.js
+--- a/tests/unit/context-pool-unknown-version.test.js	2026-11-28 15:44:48.006606798 -0800
++++ b/tests/unit/context-pool-unknown-version.test.js	2026-11-29 17:32:00.539986966 -0800
+@@ -10,6 +10,8 @@
+ 	launchOptions: () => ({}),
+ }));
+ 
++jest.mock('../../dist/src/services/addons', () => ({ resolveAddons: jest.fn(async () => ({})) }));
++
+ jest.mock('camoufox-js/dist/fingerprints.js', () => ({
+ 	generateFingerprint: () => ({}),
+ }));
+diff -ruN a/tests/unit/lifecycle-cleanup-reuse-bug.test.js b/tests/unit/lifecycle-cleanup-reuse-bug.test.js
+--- a/tests/unit/lifecycle-cleanup-reuse-bug.test.js	2026-11-28 15:44:48.006757882 -0800
++++ b/tests/unit/lifecycle-cleanup-reuse-bug.test.js	2026-11-29 17:32:02.799942611 -0800
+@@ -24,6 +24,8 @@
+ jest.mock('camoufox-js', () => ({
+   launchOptions: jest.fn(() => Promise.resolve({})),
+ }));
++jest.mock('../../dist/src/services/addons', () => ({ resolveAddons: jest.fn(async () => ({})) }));
++
+ jest.mock('camoufox-js/dist/fingerprints.js', () => ({
+   generateFingerprint: jest.fn(() => ({})),
+ }));
+diff -ruN a/tests/unit/spawn-xvfb-displayfd.test.js b/tests/unit/spawn-xvfb-displayfd.test.js
+--- a/tests/unit/spawn-xvfb-displayfd.test.js	2026-11-28 15:44:48.007323501 -0800
++++ b/tests/unit/spawn-xvfb-displayfd.test.js	2026-11-29 17:32:05.005899313 -0800
+@@ -122,6 +122,8 @@
+   launchOptions: jest.fn(async (opts) => opts),
+ }));
+ 
++jest.mock('../../dist/src/services/addons', () => ({ resolveAddons: jest.fn(async () => ({})) }));
++
+ jest.mock('camoufox-js/dist/fingerprints.js', () => ({
+   generateFingerprint: jest.fn(() => ({ mocked: true })),
+ }));

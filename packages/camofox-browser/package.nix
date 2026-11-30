@@ -39,15 +39,33 @@ in
 
     npmDepsHash = "sha256-ZljqQZTZKDxBPiP4DrmRPY4LHQ5zfXq8KIKTtapcH94=";
 
-    # Configurable noVNC location, loopback websockify bind, a public viewer URL
-    # for reverse proxies, and one viewer at a time on the shared port.
-    patches = [./vnc.patch];
+    patches = [
+      # Configurable noVNC location, loopback websockify bind, a public viewer
+      # URL for reverse proxies, and one viewer at a time on the shared port.
+      ./vnc.patch
+      # Default and hand-placed addons live in a writable CAMOFOX_ADDONS_DIR
+      # instead of the read-only install dir.
+      ./addons.patch
+      # Restores the /youtube/transcript route that camofox-mcp still calls.
+      ./youtube.patch
+      # CAMOFOX_BLOCK_WEBRTC, for when a proxy cannot carry WebRTC's UDP.
+      ./webrtc.patch
+    ];
 
     # The postinstall downloads Camoufox; swagger-ui-dist's pulls in Scarf
     # install analytics.
     npmFlags = ["--ignore-scripts"];
 
     nativeBuildInputs = [makeWrapper];
+
+    # Backport of camoufox-js 0.12.0's fix (apify/camoufox-js#316); 0.11.x
+    # flattens addon archives, leaving uBlock Origin's manifest pointing at
+    # files that are no longer in their subdirectories.
+    preBuild = ''
+      substituteInPlace node_modules/camoufox-js/dist/pkgman.js \
+        --replace-fail 'zip.extractEntryTo(entry, extractPath, false, true);' \
+          'zip.extractEntryTo(entry, extractPath, true, true);'
+    '';
 
     # These two "unit" suites create real tabs and need an installed Camoufox,
     # which the build sandbox does not have.
