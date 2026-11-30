@@ -10,16 +10,16 @@
   zstd,
   versionCheckHook,
 }: let
-  version = "0.7.16";
+  version = "0.8.4";
 
   src = fetchFromGitHub {
     owner = "superradcompany";
     repo = "microsandbox";
     tag = "v${version}";
-    hash = "sha256-zeITRKw9kV1DD22zYX05QkkcefADrSglIfAlcAShdTs=";
+    hash = "sha256-QhDXqKsmnuM7kK9xrpf4j+8yl0nClIHHZmxK3p4z2uA=";
   };
 
-  cargoHash = "sha256-YutzH5Kz+naR2nGkpKd689kfug/Plb6TIQgDEpKhJPs=";
+  cargoHash = "sha256-+MZNlwIx9nVrIVr0IhNGFsdoHD2jZda1GQKwHgHVADc=";
 
   libkrunfw = callPackage ./libkrunfw.nix {};
 
