@@ -36,16 +36,16 @@
 in
   rustPlatform.buildRustPackage rec {
     pname = "fluree";
-    version = "4.2.8";
+    version = "5.0.0";
 
     src = fetchFromGitHub {
       owner = "fluree";
       repo = "db";
       tag = "v${version}";
-      hash = "sha256-yCJIU4WhPZQpQpEMz5iavg9CDfdAgwJb4kfuLabOqOc=";
+      hash = "sha256-1XXc2clkFlEb9q0WGk0cY2Or787nc7tx4UcpnBIAM3k=";
     };
 
-    cargoHash = "sha256-TYSZPqFfGTcoPYpVT2gXmciiOCSJ8QqXf7CnxAgFH/0=";
+    cargoHash = "sha256-vrZNXaZ2ZJlGgLvO5valgVh+4qo9VkAaF5sj4+q+u9c=";
 
     # The workspace holds 44 crates; only fluree-db-cli produces a shipped
     # binary. Its default `server` feature links fluree-db-server in as a
