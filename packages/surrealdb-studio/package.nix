@@ -4,10 +4,10 @@
   appimageTools,
   fetchurl,
 }: let
-  version = "1.15.0";
+  version = "1.18.0";
 
-  x86_64Hash = "sha256-ke83W0QtBrIascy07PMQGFBdm0I/9ui5S/q7vw6b8ns=";
-  aarch64Hash = "sha256-DBjODOgfOeEJ2QKEGP7et6daRciPrQoy2thniQQmRZA=";
+  x86_64Hash = "sha256-g7/JvOkRBxvfxvjqSu8atWKEaby0LesPGmqqNBjiCyg=";
+  aarch64Hash = "sha256-wc7gOvqyJSU49ejzg39v3lgMAl2fLEI3WNQhAc2wF5A=";
 
   images = {
     x86_64-linux = {
