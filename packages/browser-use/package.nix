@@ -255,14 +255,14 @@
 in
   python.pkgs.buildPythonApplication rec {
     pname = "browser-use";
-    version = "1.0.6";
+    version = "1.0.12";
     pyproject = true;
 
     src = fetchFromGitHub {
       owner = "browser-use";
       repo = "browser-use";
       tag = version;
-      hash = "sha256-Z2Nnv9K56z7t7DjsE0bXumr0CTbxzr3PQQP7wvEZqYg=";
+      hash = "sha256-6d5eOWv6hryR1AWdwQyxU22q5JBDL64s5qqclrOwxF8=";
     };
 
     build-system = [python.pkgs.hatchling];
