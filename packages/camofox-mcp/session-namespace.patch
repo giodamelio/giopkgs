@@ -11,7 +11,7 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=tsconfig.tsbuildi
  
 diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=tsconfig.tsbuildinfo' camofox-mcp.base/docs/tool-reference/README.md camofox-mcp/docs/tool-reference/README.md
 --- a/docs/tool-reference/README.md	2026-12-11 14:49:34.958128620 -0800
-+++ b/docs/tool-reference/README.md	2026-12-11 14:56:37.532094568 -0800
++++ b/docs/tool-reference/README.md	2026-12-11 15:12:53.228658809 -0800
 @@ -2,12 +2,12 @@
  
  This page is the canonical index for the tools currently registered by `camofox-mcp`.
@@ -38,13 +38,15 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=tsconfig.tsbuildi
  | `extract_resources` | Content Extraction | Extract images, links, media, and documents from a container. |
  | `extract_structured` | Content Extraction | Extract deterministic structured JSON with a browser-side extraction schema. |
  | `batch_download` | Content Extraction | Extract and download matching resources in one operation. |
-@@ -152,6 +155,16 @@
+@@ -152,6 +155,18 @@
  | `get_download` | Return metadata for a download and optionally inline its content. Images are rendered as image output when small enough. | `downloadId: string`; `includeContent?: boolean` default `false`; `userId?: string`. | Metadata record, or metadata plus base64 `content`, or text-plus-image content for images. Large files return metadata with a `note`. | No | `get_download({ downloadId: "dl_123", includeContent: true })` |
  | `delete_download` | Delete a download from disk and the registry. | `downloadId: string`; `userId?: string`. | Browser-server delete result. | No | `delete_download({ downloadId: "dl_123" })` |
  
 +## Extensions
 +
 +These tools need a camofox-browser server that provides the `/extensions` routes. Extensions can only come from the operator's catalog (`CAMOFOX_EXTENSIONS` on the browser server): no tool takes a URL or file.
++
++An install copies the extension into the profile, so a later update to the operator's catalog does not reach profiles that already have it. To update one, call `install_extension` with the same name again. That closes the profile's running browser.
 +
 +| Name | Description | Parameters | Returns | Requires API Key | Example |
 +| --- | --- | --- | --- | --- | --- |
@@ -433,7 +435,7 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=tsconfig.tsbuildi
  });
 diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=tsconfig.tsbuildinfo' camofox-mcp.base/src/tools/extensions.ts camofox-mcp/src/tools/extensions.ts
 --- a/src/tools/extensions.ts	1969-12-31 16:00:00.000000000 -0800
-+++ b/src/tools/extensions.ts	2026-12-11 14:56:25.827362993 -0800
++++ b/src/tools/extensions.ts	2026-12-11 15:12:55.382609209 -0800
 @@ -0,0 +1,85 @@
 +import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 +import { z } from "zod";
@@ -460,7 +462,7 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=tsconfig.tsbuildi
 +export function registerExtensionTools(server: McpServer, deps: ToolDeps): void {
 +  server.tool(
 +    "install_extension",
-+    `Install a Firefox extension into one user's browser profile by its catalog name. ${CATALOG_NOTE} It loads on that profile's next launch. ${RESTART_NOTE}`,
++    `Install a Firefox extension into one user's browser profile by its catalog name. ${CATALOG_NOTE} It loads on that profile's next launch. The profile keeps the copy it installed; installing the same name again updates it to the catalog's current version. ${RESTART_NOTE}`,
 +    {
 +      name: nameField,
 +      userId: userIdField

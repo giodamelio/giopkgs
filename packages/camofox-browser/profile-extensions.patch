@@ -1,7 +1,7 @@
 diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=tsconfig.tsbuildinfo' camofox-browser.base/README.md camofox-browser/README.md
 --- a/README.md	2026-12-11 14:49:34.642798690 -0800
-+++ b/README.md	2026-12-11 14:51:18.831390302 -0800
-@@ -645,6 +645,29 @@
++++ b/README.md	2026-12-11 15:12:50.407723766 -0800
+@@ -645,6 +645,31 @@
  | GET | `/snapshot?userId=...&targetId=...` | Snapshot (OpenClaw response shape) | Query: `userId` + `targetId` | None |
  | POST | `/act` | Combined actions (`click`, `type`, `press`, `scroll`, `scrollIntoView`, `hover`, `wait`, `close`, `extractStructured`) | Body: `userId` + `targetId` + `kind` | Conditional: `Authorization: Bearer $CAMOFOX_API_KEY` |
  
@@ -26,12 +26,14 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=tsconfig.tsbuildi
 +
 +Archives are capped at 256 MiB unpacked and 20,000 entries, and entries that escape their directory are rejected. The manifest must set `browser_specific_settings.gecko.id` (or the older `applications.gecko.id`), because Firefox keys an extension's storage by that id. The extension is installed into a directory named after the id, replacing any earlier version.
 +
++An install copies the extension into the profile. Changing a catalog entry's source, for example to a newer build at a new path, does not update profiles that already have that extension. To update a profile, install the catalog name again. Each profile keeps the version it last installed until then. `GET /extensions` reports the installed `version` for comparison.
++
 +Extensions load when a browser launches. If the userId has a running browser, an install or removal closes it, its tabs are lost, and the response has `restarted: true`. The next request relaunches the browser with the new set. To keep extension storage across launches, set `CAMOFOX_FIREFOX_PREFS` to `{"extensions.webextensions.keepStorageOnUninstall": true, "extensions.webextensions.keepUuidOnUninstall": true}`.
 +
  ### Network capture
  
  Set `networkCapture: {}` on `POST /tabs` or `POST /tabs/open` to record metadata before the tab's first navigation. The response includes a private `networkKey`. Use `networkCapture: { "start": false }` to reserve a key and start recording on demand. OpenClaw's `POST /tabs/open` uses the existing canonical profile.
-@@ -912,6 +935,7 @@
+@@ -912,6 +937,7 @@
  | `CAMOFOX_COOKIES_DIR` | `~/.camofox/cookies` | Directory used by the OpenClaw plugin cookie tool |
  | `CAMOFOX_PROFILES_DIR` | `~/.camofox/profiles` | Profile storage directory (persistent per-user Firefox profiles) |
  | `CAMOFOX_FIREFOX_PREFS` | (empty) | JSON object of Firefox pref name to string, integer or boolean, applied to every browser launch and taking precedence over Camoufox's own defaults. Invalid JSON or value types stop startup. Example: `{"extensions.webextensions.keepStorageOnUninstall": true, "extensions.webextensions.keepUuidOnUninstall": true}` keeps extension storage across sessions. |
