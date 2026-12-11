@@ -1,0 +1,650 @@
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=tsconfig.tsbuildinfo' camofox-browser.base/README.md camofox-browser/README.md
+--- a/README.md	2026-12-11 15:33:48.722075096 -0800
++++ b/README.md	2026-12-11 15:34:34.971670085 -0800
+@@ -931,7 +931,7 @@
+ | `CAMOFOX_ALLOW_PRIVATE_NETWORK` | `true` on loopback binds, `false` otherwise | Allows navigation to loopback/private/link-local/metadata targets. Leave unset for the safe default; enable only for trusted deployments that intentionally need internal-network reachability. |
+ | `CAMOFOX_HEADLESS` | `true` | Display mode: `true` (headless), `false` (headed), `virtual` (Xvfb). Windows x64 supports `true` only; Xvfb/VNC is Linux-only. |
+ | `CAMOFOX_VNC_RESOLUTION` | `1920x1080x24` | Virtual Xvfb display resolution (`WIDTHxHEIGHTxDEPTH`) |
+-| `CAMOFOX_VNC_TIMEOUT_MS` | `120000` | Max VNC session duration in ms before auto-stop |
++| `CAMOFOX_VNC_TIMEOUT_MS` | `120000` | How long a VNC session stays up without a viewer, counted from start or from when the last viewer disconnected. It never stops while a viewer is connected. A connected viewer also keeps the user's browser sessions from expiring, and `CAMOFOX_SESSION_TIMEOUT` counts from when the viewer left. |
+ | `CAMOFOX_EVAL_EXTENDED_RATE_LIMIT_MAX` | `20` | Max evaluate-extended requests per user per window |
+ | `CAMOFOX_EVAL_EXTENDED_RATE_LIMIT_WINDOW_MS` | `60000` | Rate limit window duration in ms |
+ | `CAMOFOX_COOKIES_DIR` | `~/.camofox/cookies` | Directory used by the OpenClaw plugin cookie tool |
+@@ -955,7 +955,7 @@
+ | `CAMOFOX_IDLE_EXIT_TIMEOUT_MS` | `1800000` | Stage 2 daemon exit quiet window (ms, defaults to match Stage 1) |
+ | `CAMOFOX_PRESETS_FILE` | (unset) | Optional JSON file defining/overriding geo presets |
+ | `CAMOFOX_PROXY_PROFILES_FILE` | (unset) | Optional JSON file defining named proxy profiles for session-level overrides |
+-| `CAMOFOX_SESSION_TIMEOUT` | `1800000` | Session idle timeout in ms (min `60000`) |
++| `CAMOFOX_SESSION_TIMEOUT` | `1800000` | Session idle timeout in ms (min `60000`). Any request on one of the session's tabs counts as activity, and so does a connected VNC viewer. |
+ | `CAMOFOX_MAX_SESSIONS` | `50` | Maximum concurrent sessions |
+ | `CAMOFOX_MAX_TABS` | `10` | Maximum tabs per session |
+ | `PROXY_HOST` | (empty) | Proxy host (server-level default; enables proxy routing) |
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=tsconfig.tsbuildinfo' camofox-browser.base/src/services/context-pool.ts camofox-browser/src/services/context-pool.ts
+--- a/src/services/context-pool.ts	2026-12-11 15:33:48.722514026 -0800
++++ b/src/services/context-pool.ts	2026-12-11 15:30:13.409696880 -0800
+@@ -427,6 +427,14 @@
+ 		};
+ 	}
+ 
++	touch(generation: string): void {
++		for (const entry of this.pool.values()) {
++			if (entry.generation === generation) {
++				entry.lastAccess = Date.now();
++			}
++		}
++	}
++
+ 	getPoolEntries(): Map<string, PoolEntry> {
+ 		return new Map(this.pool);
+ 	}
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=tsconfig.tsbuildinfo' camofox-browser.base/src/services/session.ts camofox-browser/src/services/session.ts
+--- a/src/services/session.ts	2026-12-11 15:33:48.703854867 -0800
++++ b/src/services/session.ts	2026-12-11 15:30:11.252746578 -0800
+@@ -10,7 +10,7 @@
+ import { contextPool, type PoolEntry } from './context-pool';
+ import { cleanupUserDownloads } from './download';
+ import { decrementActiveOps, incrementActiveOps, deleteUserHealth } from './health';
+-import { stopVnc } from './vnc';
++import { stopVnc, vncViewerActivity } from './vnc';
+ import { clearNetworkCaptures, detachNetworkCaptureTab } from './network-capture';
+ import { cleanupTracing } from './tracing';
+ 
+@@ -949,7 +949,10 @@
+ 		const session = sessions.get(indexedKey);
+ 		if (session) {
+ 			const found = findTab(session, tabId);
+-			if (found) return { sessionKey: indexedKey, session, ...found };
++			if (found) {
++				touchSession(session);
++				return { sessionKey: indexedKey, session, ...found };
++			}
+ 		}
+ 
+ 		tabSessionIndex.delete(tabId);
+@@ -962,12 +965,21 @@
+ 	const found = findTab(session, tabId);
+ 	if (found) {
+ 		tabSessionIndex.set(tabId, defaultSessionKey);
++		touchSession(session);
+ 		return { sessionKey: defaultSessionKey, session, ...found };
+ 	}
+ 
+ 	return null;
+ }
+ 
++// Every tab route resolves its tab here, so a hit is the caller using the
++// session; without it a session expired SESSION_TIMEOUT_MS after creation
++// however busy it was.
++function touchSession(session: SessionData): void {
++	session.lastAccess = Date.now();
++	contextPool.touch(session.generation);
++}
++
+ function buildBrowserContextOptions(contextOverrides?: ContextOverrides | null, hasSessionProxy = false): BrowserContextOptions {
+ 	const resolved = contextOverrides || {};
+ 	const contextOptions: BrowserContextOptions = {
+@@ -1297,9 +1309,13 @@
+ 	cleanupInterval = setInterval(() => {
+ 		const now = Date.now();
+ 		for (const [sessionKey, session] of sessions) {
+-			if (now - session.lastAccess > SESSION_TIMEOUT_MS) {
++			const ownerUserId = sessionOwners.get(sessionKey) ?? sessionKey;
++			// A human on VNC is using the session without touching its tabs.
++			const viewer = vncViewerActivity(ownerUserId);
++			if (viewer.connected) continue;
++			const lastActive = Math.max(session.lastAccess, viewer.lastSeenAt ?? 0);
++			if (now - lastActive > SESSION_TIMEOUT_MS) {
+ 				if (sessionRebindReservations.has(sessionKey)) continue;
+-				const ownerUserId = sessionOwners.get(sessionKey) ?? sessionKey;
+ 				// Persistent profile is preserved on disk; closing the context frees resources.
+ 				contextPool.closeContext(sessionKey).catch(() => {});
+ 				unindexSessionTabs(session);
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=tsconfig.tsbuildinfo' camofox-browser.base/src/services/vnc.ts camofox-browser/src/services/vnc.ts
+--- a/src/services/vnc.ts	2026-12-11 15:33:48.713913963 -0800
++++ b/src/services/vnc.ts	2026-12-11 15:29:57.996052027 -0800
+@@ -1,5 +1,7 @@
+ import { type ChildProcess, spawn } from 'node:child_process';
+ import { randomBytes } from 'node:crypto';
++import fs from 'node:fs';
++import path from 'node:path';
+ 
+ import { log } from '../middleware/logging';
+ import { loadConfig } from '../utils/config';
+@@ -15,9 +17,16 @@
+ 	wsPort: number;
+ 	startedAt: number;
+ 	timeoutHandle: NodeJS.Timeout;
++	viewers: number;
++	viewerPoll: NodeJS.Timeout;
++	viewerPollFailed: boolean;
+ }
+ 
+ const vncSessions = new Map<string, VncSession>();
++// When each userId last had a viewer attached; it outlives the VNC session so
++// session expiry can count from the moment the human left.
++const lastViewerSeen = new Map<string, number>();
++const VIEWER_POLL_MS = 2000;
+ const CONFIG = loadConfig();
+ const VNC_TIMEOUT_MS = CONFIG.vncTimeoutMs;
+ const NOVNC_PATH = CONFIG.novncPath;
+@@ -31,6 +40,89 @@
+ 	return vncSessions.get(String(userId));
+ }
+ 
++/**
++ * Counts established connections to an x11vnc port. Each noVNC viewer reaches
++ * x11vnc through its own websockify connection, so this is the viewer count.
++ * x11vnc's own client_count log lines lag and miscount half-open clients.
++ */
++export function countVncViewers(vncPort: number, procNetDir = '/proc/net'): number {
++	let count = 0;
++	for (const table of ['tcp', 'tcp6']) {
++		let content: string;
++		try {
++			content = fs.readFileSync(path.join(procNetDir, table), 'utf8');
++		} catch (err) {
++			// tcp6 is absent on hosts without IPv6.
++			if (table === 'tcp6' && (err as NodeJS.ErrnoException).code === 'ENOENT') continue;
++			throw err;
++		}
++		for (const line of content.split('\n').slice(1)) {
++			const fields = line.trim().split(/\s+/);
++			if (fields.length < 4) continue;
++			const localPort = Number.parseInt(fields[1].slice(fields[1].lastIndexOf(':') + 1), 16);
++			// State 01 is ESTABLISHED; the listening socket is 0A.
++			if (localPort === vncPort && fields[3] === '01') count += 1;
++		}
++	}
++	return count;
++}
++
++export interface VncViewerActivity {
++	connected: boolean;
++	lastSeenAt?: number;
++}
++
++export function vncViewerActivity(userId: string): VncViewerActivity {
++	const key = String(userId);
++	const lastSeenAt = lastViewerSeen.get(key);
++	return {
++		connected: (vncSessions.get(key)?.viewers ?? 0) > 0,
++		...(lastSeenAt !== undefined ? { lastSeenAt } : {}),
++	};
++}
++
++// The timeout counts from start, or from the moment the last viewer left, and
++// never closes the display under a connected viewer.
++function armVncTimeout(session: VncSession): void {
++	clearTimeout(session.timeoutHandle);
++	session.timeoutHandle = setTimeout(() => {
++		if (session.viewers > 0) {
++			armVncTimeout(session);
++			return;
++		}
++		log('info', 'vnc session timed out', { userId: session.userId, timeoutMs: VNC_TIMEOUT_MS });
++		void stopVnc(session.userId);
++	}, VNC_TIMEOUT_MS);
++	session.timeoutHandle.unref();
++}
++
++function pollViewers(session: VncSession): void {
++	let viewers: number;
++	try {
++		viewers = countVncViewers(session.vncPort);
++	} catch (err) {
++		if (!session.viewerPollFailed) {
++			session.viewerPollFailed = true;
++			log('warn', 'cannot count vnc viewers; viewers will not keep the session alive', {
++				userId: session.userId,
++				error: err instanceof Error ? err.message : String(err),
++			});
++		}
++		return;
++	}
++	const previous = session.viewers;
++	session.viewers = viewers;
++	if (viewers > 0) {
++		lastViewerSeen.set(session.userId, Date.now());
++	}
++	if (previous === 0 && viewers > 0) {
++		log('info', 'vnc viewer connected', { userId: session.userId });
++	} else if (previous > 0 && viewers === 0) {
++		log('info', 'vnc viewer disconnected', { userId: session.userId });
++		armVncTimeout(session);
++	}
++}
++
+ function normalizeDisplay(displayNum: string): string {
+ 	const cleaned = String(displayNum || '').trim();
+ 	if (!cleaned.startsWith(':')) {
+@@ -165,12 +257,6 @@
+ 		throw new Error(`websockify exited early with code ${websockifyProcess.exitCode}`);
+ 	}
+ 
+-	const timeoutHandle = setTimeout(() => {
+-		log('info', 'vnc session timed out', { userId: normalizedUserId, timeoutMs: VNC_TIMEOUT_MS });
+-		void stopVnc(normalizedUserId);
+-	}, VNC_TIMEOUT_MS);
+-	timeoutHandle.unref();
+-
+ 	const session: VncSession = {
+ 		userId: normalizedUserId,
+ 		displayNum: normalizedDisplay,
+@@ -180,8 +266,14 @@
+ 		vncPort,
+ 		wsPort,
+ 		startedAt: Date.now(),
+-		timeoutHandle,
++		timeoutHandle: undefined as unknown as NodeJS.Timeout,
++		viewers: 0,
++		viewerPoll: undefined as unknown as NodeJS.Timeout,
++		viewerPollFailed: false,
+ 	};
++	armVncTimeout(session);
++	session.viewerPoll = setInterval(() => pollViewers(session), VIEWER_POLL_MS);
++	session.viewerPoll.unref();
+ 
+ 	vncSessions.set(normalizedUserId, session);
+ 
+@@ -202,6 +294,10 @@
+ 	if (!session) return false;
+ 
+ 	clearTimeout(session.timeoutHandle);
++	clearInterval(session.viewerPoll);
++	if (session.viewers > 0) {
++		lastViewerSeen.set(normalizedUserId, Date.now());
++	}
+ 	vncSessions.delete(normalizedUserId);
+ 
+ 	const processes = [session.websockifyProcess, session.x11vncProcess];
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=tsconfig.tsbuildinfo' camofox-browser.base/tests/unit/context-pool-session-teardown.test.js camofox-browser/tests/unit/context-pool-session-teardown.test.js
+--- a/tests/unit/context-pool-session-teardown.test.js	2026-12-11 15:33:48.715302745 -0800
++++ b/tests/unit/context-pool-session-teardown.test.js	2026-12-11 15:32:03.746154583 -0800
+@@ -44,7 +44,10 @@
+   incrementActiveOps: jest.fn(),
+   deleteUserHealth: jest.fn(),
+ }));
+-jest.mock('../../dist/src/services/vnc', () => ({ stopVnc: jest.fn(async () => {}) }));
++jest.mock('../../dist/src/services/vnc', () => ({
++  stopVnc: jest.fn(async () => {}),
++  vncViewerActivity: jest.fn(() => ({ connected: false })),
++}));
+ jest.mock('../../dist/src/services/tracing', () => ({ cleanupTracing: jest.fn() }));
+ 
+ const sessionModule = require('../../dist/src/services/session');
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=tsconfig.tsbuildinfo' camofox-browser.base/tests/unit/nav-recovery-routes.test.js camofox-browser/tests/unit/nav-recovery-routes.test.js
+--- a/tests/unit/nav-recovery-routes.test.js	2026-12-11 15:33:48.708716993 -0800
++++ b/tests/unit/nav-recovery-routes.test.js	2026-12-11 15:32:08.382047765 -0800
+@@ -86,6 +86,7 @@
+ 
+ jest.mock('../../dist/src/services/context-pool', () => ({
+   contextPool: {
++    touch: jest.fn(),
+     closeContext: mockCloseContext,
+     closeContextBySession: mockCloseContextBySession,
+     closeContextByUserId: mockCloseContextByUserId,
+@@ -162,6 +163,7 @@
+   startVnc: jest.fn(),
+   stopVnc: jest.fn().mockResolvedValue(undefined),
+   stopAllVnc: jest.fn(),
++  vncViewerActivity: jest.fn(() => ({ connected: false })),
+ }));
+ 
+ // Mock download service — session.ts imports it at module load
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=tsconfig.tsbuildinfo' camofox-browser.base/tests/unit/session-activity.test.js camofox-browser/tests/unit/session-activity.test.js
+--- a/tests/unit/session-activity.test.js	1969-12-31 16:00:00.000000000 -0800
++++ b/tests/unit/session-activity.test.js	2026-12-11 15:32:57.066925988 -0800
+@@ -0,0 +1,135 @@
++const mockTouch = jest.fn();
++const mockCloseContext = jest.fn(async () => {});
++const mockViewerActivity = jest.fn(() => ({ connected: false }));
++
++jest.mock('../../dist/src/services/context-pool', () => ({
++  contextPool: {
++    onEvict: () => {},
++    touch: (...args) => mockTouch(...args),
++    closeContext: (...args) => mockCloseContext(...args),
++    closeAll: async () => {},
++  },
++}));
++
++jest.mock('../../dist/src/middleware/logging', () => ({ log: () => {} }));
++
++jest.mock('../../dist/src/utils/config', () => ({
++  loadConfig: () => ({ proxy: { host: '' }, serverEnv: {}, sessionTimeoutMs: 600_000 }),
++}));
++
++jest.mock('../../dist/src/services/tab', () => ({
++  clearTabLock: () => {},
++  clearAllTabLocks: () => {},
++}));
++
++jest.mock('../../dist/src/services/download', () => ({ cleanupUserDownloads: () => 0 }));
++jest.mock('../../dist/src/services/tracing', () => ({ cleanupTracing: () => {} }));
++
++jest.mock('../../dist/src/services/vnc', () => ({
++  stopVnc: jest.fn(async () => {}),
++  vncViewerActivity: (...args) => mockViewerActivity(...args),
++}));
++
++const TIMEOUT = 600_000;
++const TICK = 60_000;
++
++let session;
++
++function addSession(userId, tabId) {
++  const key = session.getSessionMapKey(userId, null);
++  const data = {
++    context: {},
++    tabGroups: new Map([['default', new Map([[tabId, { page: {} }]])]]),
++    lastAccess: Date.now(),
++    createdAt: Date.now(),
++    generation: `gen-${userId}`,
++  };
++  session.__getSessionsMapForTests().set(key, data);
++  session.__getSessionOwnersForTests().set(key, userId);
++  return { key, data };
++}
++
++function isAlive(key) {
++  return session.__getSessionsMapForTests().has(key);
++}
++
++beforeEach(() => {
++  jest.resetModules();
++  jest.useFakeTimers();
++  jest.setSystemTime(new Date('2026-12-11T23:00:00Z'));
++  mockTouch.mockClear();
++  mockCloseContext.mockClear();
++  mockViewerActivity.mockReset();
++  mockViewerActivity.mockReturnValue({ connected: false });
++  session = require('../../dist/src/services/session');
++  session.clearAllState();
++});
++
++afterEach(() => {
++  session.stopCleanupInterval();
++  session.clearAllState();
++  jest.useRealTimers();
++});
++
++test('a tab operation inside the timeout window keeps the session through a cleanup tick', () => {
++  const { key } = addSession('busy', 'tab-1');
++  session.startCleanupInterval();
++
++  jest.advanceTimersByTime(TIMEOUT - TICK);
++  expect(session.findTabById('tab-1', 'busy')).not.toBeNull();
++  expect(mockTouch).toHaveBeenCalledWith('gen-busy');
++
++  jest.advanceTimersByTime(2 * TICK);
++  expect(isAlive(key)).toBe(true);
++  expect(mockCloseContext).not.toHaveBeenCalled();
++});
++
++test('an untouched session still expires', () => {
++  const { key } = addSession('idle', 'tab-1');
++  session.startCleanupInterval();
++
++  jest.advanceTimersByTime(TIMEOUT + TICK);
++
++  expect(isAlive(key)).toBe(false);
++  expect(mockCloseContext).toHaveBeenCalledWith(key);
++});
++
++test('a failed lookup does not refresh the session', () => {
++  const { key } = addSession('idle', 'tab-1');
++  session.startCleanupInterval();
++
++  jest.advanceTimersByTime(TIMEOUT - TICK);
++  expect(session.findTabById('tab-missing', 'idle')).toBeNull();
++  expect(session.findTabById('tab-1', 'someone-else')).toBeNull();
++  expect(mockTouch).not.toHaveBeenCalled();
++
++  jest.advanceTimersByTime(2 * TICK);
++  expect(isAlive(key)).toBe(false);
++});
++
++test('a connected VNC viewer keeps the session alive', () => {
++  const { key } = addSession('human', 'tab-1');
++  mockViewerActivity.mockImplementation((userId) => ({ connected: userId === 'human' }));
++  session.startCleanupInterval();
++
++  jest.advanceTimersByTime(3 * TIMEOUT);
++
++  expect(isAlive(key)).toBe(true);
++  expect(mockViewerActivity).toHaveBeenCalledWith('human');
++});
++
++test('the timeout counts from when the last VNC viewer left', () => {
++  const { key } = addSession('human', 'tab-1');
++  mockViewerActivity.mockReturnValue({ connected: true });
++  session.startCleanupInterval();
++  jest.advanceTimersByTime(2 * TIMEOUT - TICK / 2);
++  // Its tabs went untouched for two timeouts, but the viewer only just left.
++  mockViewerActivity.mockReturnValue({ connected: false, lastSeenAt: Date.now() });
++  jest.advanceTimersByTime(TICK / 2);
++
++  jest.advanceTimersByTime(TIMEOUT - TICK);
++  expect(isAlive(key)).toBe(true);
++
++  jest.advanceTimersByTime(2 * TICK);
++  expect(isAlive(key)).toBe(false);
++});
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=tsconfig.tsbuildinfo' camofox-browser.base/tests/unit/session-profile-rollback.test.js camofox-browser/tests/unit/session-profile-rollback.test.js
+--- a/tests/unit/session-profile-rollback.test.js	2026-12-11 15:33:48.709527069 -0800
++++ b/tests/unit/session-profile-rollback.test.js	2026-12-11 15:32:13.108938851 -0800
+@@ -69,6 +69,7 @@
+     }));
+     jest.doMock('../../dist/src/services/context-pool', () => ({
+       contextPool: {
++        touch: jest.fn(),
+         size: jest.fn(() => 0),
+         ensureContext: jest.fn(async (profileKey, userId) => ({
+           context: { newPage: jest.fn(async () => makePage()) },
+@@ -161,6 +162,7 @@
+     jest.doMock('../../dist/src/services/vnc', () => ({
+       startVnc: jest.fn(),
+       stopVnc: jest.fn(),
++      vncViewerActivity: jest.fn(() => ({ connected: false })),
+     }));
+     jest.doMock('../../dist/src/services/browser', () => ({ closeBrowser: jest.fn() }));
+   }
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=tsconfig.tsbuildinfo' camofox-browser.base/tests/unit/session-proxy-launch.test.js camofox-browser/tests/unit/session-proxy-launch.test.js
+--- a/tests/unit/session-proxy-launch.test.js	2026-12-11 15:33:48.709602576 -0800
++++ b/tests/unit/session-proxy-launch.test.js	2026-12-11 15:32:17.646834290 -0800
+@@ -32,6 +32,7 @@
+ 
+ jest.mock('../../dist/src/services/context-pool', () => ({
+   contextPool: {
++    touch: jest.fn(),
+     size: jest.fn(() => 0),
+     ensureContext: mockEnsureContext,
+     getEntry: mockGetEntry,
+@@ -71,6 +72,7 @@
+ 
+ jest.mock('../../dist/src/services/vnc', () => ({
+   stopVnc: mockStopVnc,
++  vncViewerActivity: jest.fn(() => ({ connected: false })),
+ }));
+ 
+ describe('session proxy launch wiring', () => {
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=tsconfig.tsbuildinfo' camofox-browser.base/tests/unit/vnc-viewers.test.js camofox-browser/tests/unit/vnc-viewers.test.js
+--- a/tests/unit/vnc-viewers.test.js	1969-12-31 16:00:00.000000000 -0800
++++ b/tests/unit/vnc-viewers.test.js	2026-12-11 15:33:33.714081574 -0800
+@@ -0,0 +1,176 @@
++const fs = require('node:fs');
++const os = require('node:os');
++const path = require('node:path');
++const { EventEmitter } = require('node:events');
++
++const HEADER = '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n';
++
++// Display :1 means x11vnc listens on 5901 (0x170D).
++function tcpTable(entries) {
++  return HEADER + entries.map(([local, remote, state], i) => `   ${i}: ${local} ${remote} ${state} 00000000:00000000 00:00000000 00000000  1000        0 ${1000 + i} 1\n`).join('');
++}
++
++const LISTEN = ['0100007F:170D', '00000000:0000', '0A'];
++const VIEWER = ['0100007F:170D', '0100007F:D431', '01'];
++const OTHER_PORT = ['0100007F:170E', '0100007F:D432', '01'];
++const WEBSOCKIFY_SIDE = ['0100007F:D431', '0100007F:170D', '01'];
++const CLOSING = ['0100007F:170D', '0100007F:D433', '06'];
++
++describe('countVncViewers', () => {
++  let procNet;
++
++  beforeEach(() => {
++    procNet = fs.mkdtempSync(path.join(os.tmpdir(), 'camofox-procnet-'));
++  });
++
++  afterEach(() => {
++    fs.rmSync(procNet, { recursive: true, force: true });
++  });
++
++  function load() {
++    jest.resetModules();
++    jest.doMock('../../dist/src/middleware/logging', () => ({ log: jest.fn() }));
++    jest.doMock('../../dist/src/utils/config', () => ({ loadConfig: () => ({ vncTimeoutMs: 60_000 }) }));
++    return require('../../dist/src/services/vnc');
++  }
++
++  test('counts only established connections to the x11vnc port, over IPv4 and IPv6', () => {
++    fs.writeFileSync(path.join(procNet, 'tcp'), tcpTable([LISTEN, VIEWER, OTHER_PORT, WEBSOCKIFY_SIDE, CLOSING]));
++    fs.writeFileSync(
++      path.join(procNet, 'tcp6'),
++      tcpTable([['00000000000000000000000001000000:170D', '00000000000000000000000001000000:D440', '01']]),
++    );
++
++    expect(load().countVncViewers(5901, procNet)).toBe(2);
++  });
++
++  test('tolerates a host without IPv6', () => {
++    fs.writeFileSync(path.join(procNet, 'tcp'), tcpTable([LISTEN, VIEWER]));
++    expect(load().countVncViewers(5901, procNet)).toBe(1);
++  });
++
++  test('fails loudly without the IPv4 table', () => {
++    const { countVncViewers } = load();
++    expect(() => countVncViewers(5901, procNet)).toThrow(/ENOENT.*tcp/);
++  });
++});
++
++describe('VNC viewer tracking', () => {
++  const TIMEOUT = 60_000;
++  let tcp;
++  let processes;
++  let vnc;
++
++  function fakeProcess() {
++    const proc = new EventEmitter();
++    proc.exitCode = null;
++    proc.signalCode = null;
++    proc.kill = jest.fn(() => {
++      proc.signalCode = 'SIGTERM';
++      proc.emit('exit');
++    });
++    processes.push(proc);
++    return proc;
++  }
++
++  beforeEach(() => {
++    jest.resetModules();
++    jest.useFakeTimers();
++    processes = [];
++    tcp = tcpTable([LISTEN]);
++
++    const actualFs = jest.requireActual('node:fs');
++    jest.doMock('node:fs', () => ({
++      ...actualFs,
++      readFileSync: (file, ...rest) => {
++        if (file === '/proc/net/tcp') return tcp;
++        if (file === '/proc/net/tcp6') {
++          const err = new Error('ENOENT');
++          err.code = 'ENOENT';
++          throw err;
++        }
++        return actualFs.readFileSync(file, ...rest);
++      },
++    }));
++    jest.doMock('node:child_process', () => ({
++      ...jest.requireActual('node:child_process'),
++      spawn: jest.fn(() => fakeProcess()),
++    }));
++    jest.doMock('../../dist/src/middleware/logging', () => ({ log: jest.fn() }));
++    jest.doMock('../../dist/src/utils/platform-support', () => ({
++      assertDisplayModeSupported: jest.fn(),
++      getHostOS: () => 'linux',
++    }));
++    jest.doMock('../../dist/src/utils/config', () => ({
++      loadConfig: () => ({
++        vncTimeoutMs: TIMEOUT,
++        novncPath: '/novnc',
++        vncBasePort: 6080,
++        vncHost: 'localhost',
++        vncBind: '127.0.0.1',
++        vncPublicUrl: undefined,
++      }),
++    }));
++    vnc = require('../../dist/src/services/vnc');
++  });
++
++  afterEach(() => {
++    vnc.stopAllVnc();
++    jest.useRealTimers();
++  });
++
++  async function start() {
++    const started = vnc.startVnc('human', ':1');
++    await jest.advanceTimersByTimeAsync(1000);
++    await started;
++  }
++
++  const stopped = () => processes.every((proc) => proc.kill.mock.calls.length > 0);
++
++  test('without a viewer the timeout counts from start', async () => {
++    await start();
++    await jest.advanceTimersByTimeAsync(TIMEOUT + 10);
++    expect(stopped()).toBe(true);
++    expect(vnc.getVncSession('human')).toBeUndefined();
++  });
++
++  test('a connected viewer is reported and never timed out', async () => {
++    await start();
++    tcp = tcpTable([LISTEN, VIEWER]);
++    await jest.advanceTimersByTimeAsync(2000);
++    expect(vnc.vncViewerActivity('human')).toMatchObject({ connected: true });
++
++    await jest.advanceTimersByTimeAsync(3 * TIMEOUT);
++    expect(stopped()).toBe(false);
++  });
++
++  test('the timeout restarts in full when the last viewer leaves', async () => {
++    await start();
++    tcp = tcpTable([LISTEN, VIEWER]);
++    await jest.advanceTimersByTimeAsync(2 * TIMEOUT);
++
++    tcp = tcpTable([LISTEN]);
++    await jest.advanceTimersByTimeAsync(2000);
++    const left = vnc.vncViewerActivity('human');
++    expect(left.connected).toBe(false);
++    expect(left.lastSeenAt).toBeGreaterThan(Date.now() - 4000);
++
++    await jest.advanceTimersByTimeAsync(TIMEOUT - 1000);
++    expect(stopped()).toBe(false);
++
++    await jest.advanceTimersByTimeAsync(2000);
++    expect(stopped()).toBe(true);
++  });
++
++  test('remembers when a viewer was last seen after VNC stops', async () => {
++    await start();
++    tcp = tcpTable([LISTEN, VIEWER]);
++    await jest.advanceTimersByTimeAsync(2000);
++
++    const stopping = vnc.stopVnc('human');
++    await jest.advanceTimersByTimeAsync(10);
++    await stopping;
++
++    expect(vnc.vncViewerActivity('human')).toEqual({ connected: false, lastSeenAt: Date.now() - 10 });
++  });
++});

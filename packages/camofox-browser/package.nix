@@ -62,6 +62,9 @@ in
       # /extensions routes to install them by name from the operator's
       # CAMOFOX_EXTENSIONS catalog, list and remove.
       ./profile-extensions.patch
+      # Tab requests and connected VNC viewers keep a session from expiring,
+      # and the VNC timeout restarts when the last viewer leaves.
+      ./session-activity.patch
     ];
 
     # The postinstall downloads Camoufox; swagger-ui-dist's pulls in Scarf
