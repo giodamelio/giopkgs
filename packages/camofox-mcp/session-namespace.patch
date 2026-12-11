@@ -1,0 +1,530 @@
+diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-mcp.base/docs/getting-started.md camofox-mcp/docs/getting-started.md
+--- a/docs/getting-started.md	2026-12-11 13:23:57.637430562 -0800
++++ b/docs/getting-started.md	2026-12-11 13:49:50.721853303 -0800
+@@ -97,6 +97,7 @@
+ | `CAMOFOX_HTTP_API_KEY` | none | Required for non-loopback HTTP bind | Inbound HTTP MCP Bearer token. Use at least 32 random characters. |
+ | `CAMOFOX_HTTP_ALLOWED_HOSTS` | none | No | Comma-separated Host header allowlist for HTTP transport. |
+ | `CAMOFOX_HTTP_USER_ID_HEADER` | unset | No | Request header (e.g. `X-Camofox-User-Id`) naming the caller in HTTP mode. When set, requests without a valid value (`1-64` of `A-Z a-z 0-9 _ -`) get HTTP 400, and every userId sent to the browser server becomes `<header>.<userId or "default">`. Tabs, sessions, downloads, and profiles of other header values are invisible. Only set this behind a gateway that overwrites the header; a client that can choose its own value can impersonate any other. |
++| `CAMOFOX_HTTP_SESSION_HEADER` | unset | No | Request header (e.g. `X-Camofox-Session`) naming a session within the caller's namespace. Requires `CAMOFOX_HTTP_USER_ID_HEADER`. When a request carries it, every userId becomes `<user>.<session>.<userId or "default">` and profiles are stored under `<profiles dir>/<user>/<session>/`, so each session gets its own isolated browser profiles. An invalid value gets HTTP 400. Requests without it behave as if it were unset. The same gateway trust applies: the gateway must set or strip this header. |
+ 
+ ## CLI and MCP Session Sharing
+ 
+diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-mcp.base/docs/tool-reference/README.md camofox-mcp/docs/tool-reference/README.md
+--- a/docs/tool-reference/README.md	2026-12-11 13:23:57.637406125 -0800
++++ b/docs/tool-reference/README.md	2026-12-11 13:51:07.534054322 -0800
+@@ -2,12 +2,12 @@
+ 
+ This page is the canonical index for the tools currently registered by `camofox-mcp`.
+ 
+-The current MCP `tools/list` surface exposes **53 tools across 13 categories**. This index follows the registrations in `src/tools/` and `src/server.ts`.
++The current MCP `tools/list` surface exposes **56 tools across 14 categories**. This index follows the registrations in `src/tools/` and `src/server.ts`.
+ 
+ ## Overview
+ 
+-- Total tools: **53**
+-- Categories: **13**
++- Total tools: **56**
++- Categories: **14**
+ - Primary interaction model: `create_tab` -> `navigate` or `web_search` -> `snapshot` -> interact with refs or CSS selectors
+ - Preferred read path: use `snapshot` first, then fall back to CSS-selector and DOM tools when refs are incomplete
+ - API key note: tools marked `Yes` call browser-server endpoints that require outbound `CAMOFOX_API_KEY` when the browser server is protected. HTTP transport exposure uses separate inbound `CAMOFOX_HTTP_API_KEY` Bearer authentication.
+@@ -53,6 +53,9 @@
+ | `list_downloads` | Downloads | List downloads with filters for status, file type, and size. |
+ | `get_download` | Downloads | Return download metadata and optionally inline file content. |
+ | `delete_download` | Downloads | Delete a downloaded file and registry entry. |
++| `install_extension` | Extensions | Install a Firefox extension into one user's browser profile. |
++| `list_extensions` | Extensions | List the extensions installed into one user's browser profile. |
++| `remove_extension` | Extensions | Remove an extension from one user's browser profile. |
+ | `extract_resources` | Content Extraction | Extract images, links, media, and documents from a container. |
+ | `extract_structured` | Content Extraction | Extract deterministic structured JSON with a browser-side extraction schema. |
+ | `batch_download` | Content Extraction | Extract and download matching resources in one operation. |
+@@ -152,6 +155,16 @@
+ | `get_download` | Return metadata for a download and optionally inline its content. Images are rendered as image output when small enough. | `downloadId: string`; `includeContent?: boolean` default `false`; `userId?: string`. | Metadata record, or metadata plus base64 `content`, or text-plus-image content for images. Large files return metadata with a `note`. | No | `get_download({ downloadId: "dl_123", includeContent: true })` |
+ | `delete_download` | Delete a download from disk and the registry. | `downloadId: string`; `userId?: string`. | Browser-server delete result. | No | `delete_download({ downloadId: "dl_123" })` |
+ 
++## Extensions
++
++These tools need a camofox-browser server that provides the `/extensions` routes.
++
++| Name | Description | Parameters | Returns | Requires API Key | Example |
++| --- | --- | --- | --- | --- | --- |
++| `install_extension` | Install a Firefox extension into one user's browser profile from an https `.xpi` URL. The manifest must set a gecko id. A running browser for that user is closed so the change applies, which invalidates its tracked tabs. | `url: string`; `userId?: string`. | `ok`, `userId`, `extension` (`id`, `name`, `version`), `restarted`, `message`. | No | `install_extension({ url: "https://addons.mozilla.org/firefox/downloads/latest/ublock-origin/latest.xpi" })` |
++| `list_extensions` | List the extensions installed into one user's browser profile. | `userId?: string`. | `userId`, `extensions` of `id`, `name?`, `version?`, `error?`. | No | `list_extensions({})` |
++| `remove_extension` | Remove an extension from one user's browser profile. A running browser for that user is closed so the change applies. | `id: string` from `list_extensions`; `userId?: string`. | `ok`, `userId`, `id`, `restarted`, `message`. | No | `remove_extension({ id: "uBlock0@raymondhill.net" })` |
++
+ ## Content Extraction
+ 
+ | Name | Description | Parameters | Returns | Requires API Key | Example |
+diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-mcp.base/src/client.ts camofox-mcp/src/client.ts
+--- a/src/client.ts	2026-12-11 13:23:57.638622674 -0800
++++ b/src/client.ts	2026-12-11 13:50:11.395369058 -0800
+@@ -204,6 +204,34 @@
+   })
+   .passthrough();
+ 
++const ExtensionSchema = z
++  .object({
++    id: z.string(),
++    name: z.string().optional(),
++    version: z.string().optional(),
++    error: z.string().optional()
++  })
++  .passthrough();
++
++const ExtensionListResponseSchema = z
++  .object({
++    userId: z.string(),
++    extensions: z.array(ExtensionSchema)
++  })
++  .passthrough();
++
++const ExtensionChangeResponseSchema = z
++  .object({
++    ok: z.boolean(),
++    userId: z.string(),
++    restarted: z.boolean(),
++    message: z.string()
++  })
++  .passthrough();
++
++export type ExtensionListResponse = z.infer<typeof ExtensionListResponseSchema>;
++export type ExtensionChangeResponse = z.infer<typeof ExtensionChangeResponseSchema>;
++
+ const USER_AGNOSTIC_PATHS = new Set(["/health", "/presets", "/network/capabilities", "/youtube/transcript"]);
+ 
+ const LONG_TEXT_THRESHOLD =parseInt(process.env.CAMOFOX_LONG_TEXT_THRESHOLD || "400", 10);
+@@ -694,6 +722,33 @@
+     );
+   }
+ 
++  async listExtensions(userId: string): Promise<ExtensionListResponse> {
++    return this.requestJson(
++      `/extensions?${new URLSearchParams({ userId }).toString()}`,
++      { method: "GET" },
++      ExtensionListResponseSchema
++    );
++  }
++
++  async installExtension(userId: string, url: string): Promise<ExtensionChangeResponse> {
++    return this.requestJson(
++      "/extensions",
++      {
++        method: "POST",
++        body: JSON.stringify({ userId, url })
++      },
++      ExtensionChangeResponseSchema
++    );
++  }
++
++  async removeExtension(userId: string, id: string): Promise<ExtensionChangeResponse> {
++    return this.requestJson(
++      `/extensions/${encodeURIComponent(id)}?${new URLSearchParams({ userId }).toString()}`,
++      { method: "DELETE" },
++      ExtensionChangeResponseSchema
++    );
++  }
++
+   async snapshot(tabId: string, userId: string, offset?: number): Promise<SnapshotResponse> {
+     const params = new URLSearchParams({ userId });
+     if (offset !== undefined) {
+diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-mcp.base/src/config.ts camofox-mcp/src/config.ts
+--- a/src/config.ts	2026-12-11 13:23:57.638652809 -0800
++++ b/src/config.ts	2026-12-11 13:49:40.836084878 -0800
+@@ -70,11 +70,11 @@
+   return trimmed ? trimmed : undefined;
+ }
+ 
+-function parseHeaderName(raw: string | undefined): string | undefined {
++function parseHeaderName(raw: string | undefined, variable: string): string | undefined {
+   const trimmed = raw?.trim();
+   if (!trimmed) return undefined;
+   if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(trimmed)) {
+-    throw new Error(`CAMOFOX_HTTP_USER_ID_HEADER is not a valid HTTP header name: "${trimmed}"`);
++    throw new Error(`${variable} is not a valid HTTP header name: "${trimmed}"`);
+   }
+   return trimmed;
+ }
+@@ -226,11 +226,16 @@
+     httpRateLimit: cli.httpRateLimit ?? httpRateLimitFromEnv ?? 60,
+     httpApiKey: cli.httpApiKey ?? normalizeOptionalSecret(env.CAMOFOX_HTTP_API_KEY),
+     httpAllowedHosts: cli.httpAllowedHosts ?? parseCsvList(env.CAMOFOX_HTTP_ALLOWED_HOSTS),
+-    httpUserIdHeader: parseHeaderName(env.CAMOFOX_HTTP_USER_ID_HEADER),
++    httpUserIdHeader: parseHeaderName(env.CAMOFOX_HTTP_USER_ID_HEADER, "CAMOFOX_HTTP_USER_ID_HEADER"),
++    httpSessionHeader: parseHeaderName(env.CAMOFOX_HTTP_SESSION_HEADER, "CAMOFOX_HTTP_SESSION_HEADER"),
+     defaultViewport: parseViewportString(cli.defaultViewport ?? env.CAMOFOX_VIEWPORT)
+   };
+ 
+   assertHttpConfigSafe(config);
+ 
++  if (config.httpSessionHeader && !config.httpUserIdHeader) {
++    throw new Error("CAMOFOX_HTTP_SESSION_HEADER requires CAMOFOX_HTTP_USER_ID_HEADER");
++  }
++
+   return config;
+ }
+diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-mcp.base/src/http.ts camofox-mcp/src/http.ts
+--- a/src/http.ts	2026-12-11 13:23:57.638673291 -0800
++++ b/src/http.ts	2026-12-11 13:49:43.400024817 -0800
+@@ -181,7 +181,15 @@
+         sendInvalidRequest(res, `Invalid ${config.httpUserIdHeader} header: use 1-64 letters, digits, '_' or '-'`);
+         return;
+       }
+-      userIdNamespace = new UserIdNamespace(headerValue);
++      let session: string | undefined;
++      if (config.httpSessionHeader) {
++        session = req.get(config.httpSessionHeader);
++        if (session !== undefined && !isValidUserIdSegment(session)) {
++          sendInvalidRequest(res, `Invalid ${config.httpSessionHeader} header: use 1-64 letters, digits, '_' or '-'`);
++          return;
++        }
++      }
++      userIdNamespace = new UserIdNamespace(headerValue, session);
+     }
+ 
+     try {
+diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-mcp.base/src/server.ts camofox-mcp/src/server.ts
+--- a/src/server.ts	2026-12-11 13:23:57.638692475 -0800
++++ b/src/server.ts	2026-12-11 13:50:24.580060251 -0800
+@@ -11,6 +11,7 @@
+ import { registerNavigationTools } from "./tools/navigation.js";
+ import { registerObservationTools } from "./tools/observation.js";
+ import { registerDownloadTools } from "./tools/downloads.js";
++import { registerExtensionTools } from "./tools/extensions.js";
+ import { registerExtractionTools } from "./tools/extraction.js";
+ import { registerPresetTools } from "./tools/presets.js";
+ import { registerProfileTools } from "./tools/profiles.js";
+@@ -62,6 +63,7 @@
+   registerBatchTools(server, deps);
+   registerProfileTools(server, deps);
+   registerPresetTools(server, deps);
++  registerExtensionTools(server, deps);
+ 
+   registerPrompts(server, deps);
+ 
+diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-mcp.base/src/__tests__/user-namespace.test.ts camofox-mcp/src/__tests__/user-namespace.test.ts
+--- a/src/__tests__/user-namespace.test.ts	2026-12-11 13:23:57.638175617 -0800
++++ b/src/__tests__/user-namespace.test.ts	2026-12-11 13:51:38.459330199 -0800
+@@ -1,6 +1,7 @@
+ import { once } from "node:events";
+ import { createServer as createHttpServer, type Server } from "node:http";
+ import type { AddressInfo } from "node:net";
++import { join } from "node:path";
+ 
+ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+@@ -13,7 +14,14 @@
+ import { createServer } from "../server.js";
+ import { getAllTrackedTabs, removeTrackedTab, trackTab } from "../state.js";
+ import type { Config, TabInfo } from "../types.js";
+-import { resolveTabOwner, resolveUserId, UserIdNamespace } from "../user-namespace.js";
++import {
++  autoProfileIdFor,
++  displayUserId,
++  profilesDirFor,
++  resolveTabOwner,
++  resolveUserId,
++  UserIdNamespace
++} from "../user-namespace.js";
+ 
+ const GRANT_A = "6f1c2a8e-3b4d-4c5e-9f60-7a8b9c0d1e2f";
+ const GRANT_B = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+@@ -313,4 +321,156 @@
+       /CAMOFOX_HTTP_USER_ID_HEADER/
+     );
+   });
++
++  const withSession = { ...enabled, CAMOFOX_HTTP_SESSION_HEADER: "X-Camofox-Session" };
++
++  it("accepts a valid session header", async () => {
++    const response = await post(withSession, { "x-camofox-user-id": GRANT_A, "x-camofox-session": "proj_1" });
++    expect(response.status).toBe(200);
++  });
++
++  it("accepts a request without the session header", async () => {
++    const response = await post(withSession, { "x-camofox-user-id": GRANT_A });
++    expect(response.status).toBe(200);
++  });
++
++  it.each(["", "a.b", "a/b", "x".repeat(65)])("rejects invalid session header value %j", async (value) => {
++    const response = await post(withSession, { "x-camofox-user-id": GRANT_A, "x-camofox-session": value });
++    expect(response.status).toBe(400);
++    expect(await response.json()).toMatchObject({ jsonrpc: "2.0", error: { code: -32600 }, id: null });
++  });
++
++  it("requires the user ID header for the session header", () => {
++    expect(() => loadConfig([], { CAMOFOX_HTTP_SESSION_HEADER: "X-Camofox-Session" } as NodeJS.ProcessEnv)).toThrow(
++      /CAMOFOX_HTTP_SESSION_HEADER requires CAMOFOX_HTTP_USER_ID_HEADER/
++    );
++  });
++
++  it("rejects an invalid session header name at startup", () => {
++    expect(() => loadConfig([], { ...enabled, CAMOFOX_HTTP_SESSION_HEADER: "X Bad" } as NodeJS.ProcessEnv)).toThrow(
++      /CAMOFOX_HTTP_SESSION_HEADER is not a valid HTTP header name/
++    );
++  });
++});
++
++describe("UserIdNamespace with a session", () => {
++  it("locks every userId, including the default, under <user>.<session>", () => {
++    const namespace = new UserIdNamespace("a", "s");
++    expect(namespace.id).toBe("a.s");
++    expect(namespace.qualify()).toBe("a.s.default");
++    expect(namespace.qualify("work")).toBe("a.s.work");
++    expect(resolveUserId({ config: { defaultUserId: "configured", profilesDir: "/tmp" }, userIdNamespace: namespace })).toBe(
++      "a.s.default"
++    );
++  });
++
++  it("keeps the session-less namespace from owning a session's userIds", () => {
++    expect(new UserIdNamespace("a").owns("a.s.x")).toBe(false);
++  });
++
++  it("keeps a session from owning another session's or a deeper userId", () => {
++    const namespace = new UserIdNamespace("a", "s");
++    expect(namespace.owns("a.s.x")).toBe(true);
++    expect(namespace.owns("a.s2.x")).toBe(false);
++    expect(namespace.owns("a.s.x.y")).toBe(false);
++    expect(namespace.owns("a.x")).toBe(false);
++  });
++
++  it.each(["", "a.b", "x".repeat(65)])("rejects invalid session %j", (session) => {
++    expect(() => new UserIdNamespace("a", session)).toThrow(AppError);
++  });
++
++  it("shows agents only the local part", () => {
++    const scope = { config: { defaultUserId: "configured", profilesDir: "/p" }, userIdNamespace: new UserIdNamespace("a", "s") };
++    expect(displayUserId(scope, "a.s.work")).toBe("work");
++    expect(autoProfileIdFor(scope, "a.s.work")).toBe("_auto_work");
++  });
++
++  it("stores profiles per user and session", () => {
++    const config = { defaultUserId: "configured", profilesDir: "/p" };
++    expect(profilesDirFor({ config })).toBe("/p");
++    expect(profilesDirFor({ config, userIdNamespace: new UserIdNamespace("a") })).toBe(join("/p", "a"));
++    expect(profilesDirFor({ config, userIdNamespace: new UserIdNamespace("a", "s") })).toBe(join("/p", "a", "s"));
++  });
++});
++
++describe("extension tools with a user ID namespace", () => {
++  let requests: Array<{ method: string; path: string; body: any }>;
++  let config: Config;
++  let restarted: boolean;
++
++  beforeEach(async () => {
++    requests = [];
++    restarted = false;
++    const fixture = createHttpServer(async (req, res) => {
++      let raw = "";
++      for await (const chunk of req) raw += chunk;
++      const body = raw ? JSON.parse(raw) : undefined;
++      requests.push({ method: req.method!, path: req.url!, body });
++      res.setHeader("content-type", "application/json");
++      const url = new URL(req.url!, "http://fixture");
++
++      if (req.method === "GET" && url.pathname === "/extensions") {
++        res.end(JSON.stringify({ userId: url.searchParams.get("userId"), extensions: [{ id: "ext@test.dev", name: "Ext", version: "1" }] }));
++        return;
++      }
++      if (req.method === "POST" && url.pathname === "/extensions") {
++        res.end(JSON.stringify({ ok: true, userId: body.userId, extension: { id: "ext@test.dev" }, restarted, message: "m" }));
++        return;
++      }
++      if (req.method === "DELETE" && url.pathname.startsWith("/extensions/")) {
++        res.end(JSON.stringify({ ok: true, userId: url.searchParams.get("userId"), id: "ext@test.dev", restarted, message: "m" }));
++        return;
++      }
++      res.statusCode = 404;
++      res.end(JSON.stringify({ error: "not found" }));
++    });
++    const baseUrl = await listen(fixture);
++    config = loadConfig([], { CAMOFOX_URL: baseUrl, CAMOFOX_AUTO_SAVE: "false" } as NodeJS.ProcessEnv);
++  });
++
++  async function connect(namespace: UserIdNamespace): Promise<Client> {
++    const { server } = createServer(config, { userIdNamespace: namespace });
++    const client = new Client({ name: "extensions", version: "1.0.0" });
++    const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
++    await server.connect(serverSide);
++    await client.connect(clientSide);
++    return client;
++  }
++
++  it("confines install, list and remove to the caller's session", async () => {
++    const client = await connect(new UserIdNamespace(GRANT_A, "proj"));
++
++    const installed = await client.callTool({ name: "install_extension", arguments: { url: "https://addons.mozilla.org/x.xpi" } });
++    expect(parseText(installed)).toMatchObject({ userId: "default", extension: { id: "ext@test.dev" } });
++    const listed = await client.callTool({ name: "list_extensions", arguments: { userId: "work" } });
++    expect(parseText(listed)).toMatchObject({ userId: "work", extensions: [{ id: "ext@test.dev" }] });
++    await client.callTool({ name: "remove_extension", arguments: { id: "ext@test.dev" } });
++
++    expect(requests.map((request) => [request.method, request.path, request.body?.userId])).toEqual([
++      ["POST", "/extensions", `${GRANT_A}.proj.default`],
++      ["GET", `/extensions?userId=${GRANT_A}.proj.work`, undefined],
++      ["DELETE", `/extensions/ext%40test.dev?userId=${GRANT_A}.proj.default`, undefined]
++    ]);
++  });
++
++  it("refuses a userId that would leave the session", async () => {
++    const client = await connect(new UserIdNamespace(GRANT_A, "proj"));
++
++    const result = await client.callTool({ name: "list_extensions", arguments: { userId: "other.default" } });
++    expect(result.isError).toBe(true);
++    expect(requests).toHaveLength(0);
++  });
++
++  it("forgets the user's tracked tabs when the browser was restarted", async () => {
++    const namespace = new UserIdNamespace(GRANT_A, "proj");
++    trackTab(makeTab("tab-live", `${GRANT_A}.proj.default`));
++    trackTab(makeTab("tab-other", `${GRANT_A}.proj.work`));
++    restarted = true;
++    const client = await connect(namespace);
++
++    await client.callTool({ name: "install_extension", arguments: { url: "https://addons.mozilla.org/x.xpi" } });
++
++    expect(getAllTrackedTabs().map((tab) => tab.tabId)).toEqual(["tab-other"]);
++  });
+ });
+diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-mcp.base/src/tools/extensions.ts camofox-mcp/src/tools/extensions.ts
+--- a/src/tools/extensions.ts	1969-12-31 16:00:00.000000000 -0800
++++ b/src/tools/extensions.ts	2026-12-11 13:50:21.238138523 -0800
+@@ -0,0 +1,80 @@
++import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
++import { z } from "zod";
++
++import { okResult, toErrorResult } from "../errors.js";
++import { clearTrackedTabsByUserId } from "../state.js";
++import type { ToolDeps } from "../server.js";
++import { displayUserId, resolveUserId } from "../user-namespace.js";
++
++const userIdField = z
++  .string()
++  .min(1)
++  .optional()
++  .describe("User ID whose browser profile the extension belongs to (default: CAMOFOX_DEFAULT_USER_ID)");
++
++const RESTART_NOTE =
++  "If that user's browser is running it is closed so the change applies; its tabs are gone, so check restarted in the response and create new tabs when it is true.";
++
++export function registerExtensionTools(server: McpServer, deps: ToolDeps): void {
++  server.tool(
++    "install_extension",
++    `Install a Firefox extension into one user's browser profile from an https .xpi URL, such as an addons.mozilla.org download link. The extension needs a fixed gecko id and loads on that profile's next launch. ${RESTART_NOTE}`,
++    {
++      url: z.string().url().describe("https URL of the .xpi file"),
++      userId: userIdField
++    },
++    async (input: unknown) => {
++      try {
++        const parsed = z.object({ url: z.string().url(), userId: userIdField }).parse(input);
++        const userId = resolveUserId(deps, parsed.userId);
++        const result = await deps.client.installExtension(userId, parsed.url);
++        if (result.restarted) {
++          clearTrackedTabsByUserId(userId);
++        }
++        return okResult({ ...result, userId: displayUserId(deps, userId) });
++      } catch (error) {
++        return toErrorResult(error);
++      }
++    }
++  );
++
++  server.tool(
++    "list_extensions",
++    "List the extensions installed into one user's browser profile, beyond those the server loads for every profile.",
++    {
++      userId: userIdField
++    },
++    async (input: unknown) => {
++      try {
++        const parsed = z.object({ userId: userIdField }).parse(input);
++        const userId = resolveUserId(deps, parsed.userId);
++        const result = await deps.client.listExtensions(userId);
++        return okResult({ ...result, userId: displayUserId(deps, userId) });
++      } catch (error) {
++        return toErrorResult(error);
++      }
++    }
++  );
++
++  server.tool(
++    "remove_extension",
++    `Remove an extension from one user's browser profile by the id list_extensions reports. ${RESTART_NOTE}`,
++    {
++      id: z.string().min(1).describe("Extension id from list_extensions"),
++      userId: userIdField
++    },
++    async (input: unknown) => {
++      try {
++        const parsed = z.object({ id: z.string().min(1), userId: userIdField }).parse(input);
++        const userId = resolveUserId(deps, parsed.userId);
++        const result = await deps.client.removeExtension(userId, parsed.id);
++        if (result.restarted) {
++          clearTrackedTabsByUserId(userId);
++        }
++        return okResult({ ...result, userId: displayUserId(deps, userId) });
++      } catch (error) {
++        return toErrorResult(error);
++      }
++    }
++  );
++}
+diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-mcp.base/src/types.ts camofox-mcp/src/types.ts
+--- a/src/types.ts	2026-12-11 13:23:57.638727578 -0800
++++ b/src/types.ts	2026-12-11 13:49:38.592137445 -0800
+@@ -15,6 +15,7 @@
+   httpApiKey?: string;
+   httpAllowedHosts?: string[];
+   httpUserIdHeader?: string;
++  httpSessionHeader?: string;
+   defaultViewport?: { width: number; height: number };
+ }
+ 
+diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-mcp.base/src/user-namespace.ts camofox-mcp/src/user-namespace.ts
+--- a/src/user-namespace.ts	2026-12-11 13:23:57.638745397 -0800
++++ b/src/user-namespace.ts	2026-12-11 13:49:22.714509407 -0800
+@@ -14,16 +14,23 @@
+  * Confines every userId sent to the CamoFox server to `<id>.<suffix>`.
+  * Used by the HTTP transport when CAMOFOX_HTTP_USER_ID_HEADER is set, so that
+  * callers identified by a trusted gateway header cannot reach each other's
+- * sessions, tabs, downloads, or profiles.
++ * sessions, tabs, downloads, or profiles. With a session (from
++ * CAMOFOX_HTTP_SESSION_HEADER) the id becomes `<user>.<session>`, locking the
++ * caller into that session's sub-namespace.
+  */
+ export class UserIdNamespace {
++  readonly id: string;
+   readonly prefix: string;
+ 
+-  constructor(readonly id: string) {
+-    if (!isValidUserIdSegment(id)) {
++  constructor(readonly user: string, readonly session?: string) {
++    if (!isValidUserIdSegment(user)) {
+       throw new AppError("VALIDATION_ERROR", "Invalid user ID namespace: use 1-64 letters, digits, '_' or '-'");
+     }
+-    this.prefix = `${id}.`;
++    if (session !== undefined && !isValidUserIdSegment(session)) {
++      throw new AppError("VALIDATION_ERROR", "Invalid session namespace: use 1-64 letters, digits, '_' or '-'");
++    }
++    this.id = session === undefined ? user : `${user}.${session}`;
++    this.prefix = `${this.id}.`;
+   }
+ 
+   qualify(suffix: string = DEFAULT_SUFFIX): string {
+@@ -82,9 +89,13 @@
+ }
+ 
+ export function profilesDirFor(scope: UserScope): string {
+-  return scope.userIdNamespace
+-    ? join(scope.config.profilesDir, scope.userIdNamespace.id)
+-    : scope.config.profilesDir;
++  const namespace = scope.userIdNamespace;
++  if (!namespace) {
++    return scope.config.profilesDir;
++  }
++  return namespace.session === undefined
++    ? join(scope.config.profilesDir, namespace.user)
++    : join(scope.config.profilesDir, namespace.user, namespace.session);
+ }
+ 
+ export function autoProfileIdFor(scope: UserScope, userId: string): string {

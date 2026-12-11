@@ -14,9 +14,15 @@ buildNpmPackage rec {
     hash = "sha256-gCkV3A9LGXI2For8wqsg2B2SQ/lRtPyHlP1jK2Xyx7Y=";
   };
 
-  # Opt-in CAMOFOX_HTTP_USER_ID_HEADER: confines each HTTP caller to its own
-  # `<header>.<userId>` namespace on the browser server. Written to be upstreamed.
-  patches = [./grant-namespace.patch];
+  patches = [
+    # Opt-in CAMOFOX_HTTP_USER_ID_HEADER: confines each HTTP caller to its own
+    # `<header>.<userId>` namespace on the browser server. Written to be upstreamed.
+    ./grant-namespace.patch
+    # Opt-in CAMOFOX_HTTP_SESSION_HEADER: a `<user>.<session>` sub-namespace
+    # with its own profiles, plus install/list/remove_extension tools for
+    # camofox-browser's per-profile extension routes.
+    ./session-namespace.patch
+  ];
 
   npmDepsHash = "sha256-Epg4GLzpRHu6ZBGxiufFrt1jQ2lZHKgHd0adnKOsths=";
 
