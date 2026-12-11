@@ -20,7 +20,7 @@ buildNpmPackage rec {
     ./grant-namespace.patch
     # Opt-in CAMOFOX_HTTP_SESSION_HEADER: a `<user>.<session>` sub-namespace
     # with its own profiles, plus install/list/remove_extension tools for
-    # camofox-browser's per-profile extension routes.
+    # camofox-browser's per-profile extension routes, by catalog name only.
     ./session-namespace.patch
   ];
 

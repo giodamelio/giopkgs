@@ -1,6 +1,6 @@
-diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-mcp.base/docs/getting-started.md camofox-mcp/docs/getting-started.md
---- a/docs/getting-started.md	2026-12-11 13:23:57.637430562 -0800
-+++ b/docs/getting-started.md	2026-12-11 13:49:50.721853303 -0800
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=tsconfig.tsbuildinfo' camofox-mcp.base/docs/getting-started.md camofox-mcp/docs/getting-started.md
+--- a/docs/getting-started.md	2026-12-11 14:49:34.976504779 -0800
++++ b/docs/getting-started.md	2026-12-11 14:49:35.090271641 -0800
 @@ -97,6 +97,7 @@
  | `CAMOFOX_HTTP_API_KEY` | none | Required for non-loopback HTTP bind | Inbound HTTP MCP Bearer token. Use at least 32 random characters. |
  | `CAMOFOX_HTTP_ALLOWED_HOSTS` | none | No | Comma-separated Host header allowlist for HTTP transport. |
@@ -9,9 +9,9 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-mcp.base/docs/gettin
  
  ## CLI and MCP Session Sharing
  
-diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-mcp.base/docs/tool-reference/README.md camofox-mcp/docs/tool-reference/README.md
---- a/docs/tool-reference/README.md	2026-12-11 13:23:57.637406125 -0800
-+++ b/docs/tool-reference/README.md	2026-12-11 13:51:07.534054322 -0800
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=tsconfig.tsbuildinfo' camofox-mcp.base/docs/tool-reference/README.md camofox-mcp/docs/tool-reference/README.md
+--- a/docs/tool-reference/README.md	2026-12-11 14:49:34.958128620 -0800
++++ b/docs/tool-reference/README.md	2026-12-11 14:56:37.532094568 -0800
 @@ -2,12 +2,12 @@
  
  This page is the canonical index for the tools currently registered by `camofox-mcp`.
@@ -32,8 +32,8 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-mcp.base/docs/tool-r
  | `list_downloads` | Downloads | List downloads with filters for status, file type, and size. |
  | `get_download` | Downloads | Return download metadata and optionally inline file content. |
  | `delete_download` | Downloads | Delete a downloaded file and registry entry. |
-+| `install_extension` | Extensions | Install a Firefox extension into one user's browser profile. |
-+| `list_extensions` | Extensions | List the extensions installed into one user's browser profile. |
++| `install_extension` | Extensions | Install a catalog extension into one user's browser profile. |
++| `list_extensions` | Extensions | List one user's installed extensions and the installable catalog names. |
 +| `remove_extension` | Extensions | Remove an extension from one user's browser profile. |
  | `extract_resources` | Content Extraction | Extract images, links, media, and documents from a container. |
  | `extract_structured` | Content Extraction | Extract deterministic structured JSON with a browser-side extraction schema. |
@@ -44,32 +44,41 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-mcp.base/docs/tool-r
  
 +## Extensions
 +
-+These tools need a camofox-browser server that provides the `/extensions` routes.
++These tools need a camofox-browser server that provides the `/extensions` routes. Extensions can only come from the operator's catalog (`CAMOFOX_EXTENSIONS` on the browser server): no tool takes a URL or file.
 +
 +| Name | Description | Parameters | Returns | Requires API Key | Example |
 +| --- | --- | --- | --- | --- | --- |
-+| `install_extension` | Install a Firefox extension into one user's browser profile from an https `.xpi` URL. The manifest must set a gecko id. A running browser for that user is closed so the change applies, which invalidates its tracked tabs. | `url: string`; `userId?: string`. | `ok`, `userId`, `extension` (`id`, `name`, `version`), `restarted`, `message`. | No | `install_extension({ url: "https://addons.mozilla.org/firefox/downloads/latest/ublock-origin/latest.xpi" })` |
-+| `list_extensions` | List the extensions installed into one user's browser profile. | `userId?: string`. | `userId`, `extensions` of `id`, `name?`, `version?`, `error?`. | No | `list_extensions({})` |
++| `install_extension` | Install a Firefox extension from the operator's catalog into one user's browser profile, by catalog name. A running browser for that user is closed so the change applies, which invalidates its tracked tabs. | `name: string` from `list_extensions` `catalog`; `userId?: string`. | `ok`, `userId`, `extension` (`id`, `name`, `version`, `catalogName`), `restarted`, `message`. | No | `install_extension({ name: "ublock" })` |
++| `list_extensions` | List the extensions installed into one user's browser profile, and the catalog names that `install_extension` accepts. | `userId?: string`. | `userId`, `extensions` of `id`, `name?`, `version?`, `catalogName?`, `error?`, and `catalog`, an array of names. | No | `list_extensions({})` |
 +| `remove_extension` | Remove an extension from one user's browser profile. A running browser for that user is closed so the change applies. | `id: string` from `list_extensions`; `userId?: string`. | `ok`, `userId`, `id`, `restarted`, `message`. | No | `remove_extension({ id: "uBlock0@raymondhill.net" })` |
 +
  ## Content Extraction
  
  | Name | Description | Parameters | Returns | Requires API Key | Example |
-diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-mcp.base/src/client.ts camofox-mcp/src/client.ts
---- a/src/client.ts	2026-12-11 13:23:57.638622674 -0800
-+++ b/src/client.ts	2026-12-11 13:50:11.395369058 -0800
-@@ -204,6 +204,34 @@
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=tsconfig.tsbuildinfo' camofox-mcp.base/src/client.ts camofox-mcp/src/client.ts
+--- a/src/client.ts	2026-12-11 14:49:34.976619449 -0800
++++ b/src/client.ts	2026-12-11 14:56:11.515691163 -0800
+@@ -204,7 +204,50 @@
    })
    .passthrough();
  
+-const USER_AGNOSTIC_PATHS = new Set(["/health", "/presets", "/network/capabilities", "/youtube/transcript"]);
 +const ExtensionSchema = z
 +  .object({
 +    id: z.string(),
 +    name: z.string().optional(),
 +    version: z.string().optional(),
++    catalogName: z.string().optional(),
 +    error: z.string().optional()
 +  })
 +  .passthrough();
++
++const ExtensionCatalogSchema = z.array(
++  z.object({
++    name: z.string(),
++    kind: z.enum(["path", "url"])
++  })
++);
 +
 +const ExtensionListResponseSchema = z
 +  .object({
@@ -87,13 +96,21 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-mcp.base/src/client.
 +  })
 +  .passthrough();
 +
++export type ExtensionCatalog = z.infer<typeof ExtensionCatalogSchema>;
 +export type ExtensionListResponse = z.infer<typeof ExtensionListResponseSchema>;
 +export type ExtensionChangeResponse = z.infer<typeof ExtensionChangeResponseSchema>;
 +
- const USER_AGNOSTIC_PATHS = new Set(["/health", "/presets", "/network/capabilities", "/youtube/transcript"]);
++const USER_AGNOSTIC_PATHS = new Set([
++  "/health",
++  "/presets",
++  "/network/capabilities",
++  "/youtube/transcript",
++  "/extensions/catalog"
++]);
  
  const LONG_TEXT_THRESHOLD =parseInt(process.env.CAMOFOX_LONG_TEXT_THRESHOLD || "400", 10);
-@@ -694,6 +722,33 @@
+ 
+@@ -694,6 +737,37 @@
      );
    }
  
@@ -105,12 +122,16 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-mcp.base/src/client.
 +    );
 +  }
 +
-+  async installExtension(userId: string, url: string): Promise<ExtensionChangeResponse> {
++  async getExtensionCatalog(): Promise<ExtensionCatalog> {
++    return this.requestJson("/extensions/catalog", { method: "GET" }, ExtensionCatalogSchema);
++  }
++
++  async installExtension(userId: string, name: string): Promise<ExtensionChangeResponse> {
 +    return this.requestJson(
 +      "/extensions",
 +      {
 +        method: "POST",
-+        body: JSON.stringify({ userId, url })
++        body: JSON.stringify({ userId, name })
 +      },
 +      ExtensionChangeResponseSchema
 +    );
@@ -127,9 +148,9 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-mcp.base/src/client.
    async snapshot(tabId: string, userId: string, offset?: number): Promise<SnapshotResponse> {
      const params = new URLSearchParams({ userId });
      if (offset !== undefined) {
-diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-mcp.base/src/config.ts camofox-mcp/src/config.ts
---- a/src/config.ts	2026-12-11 13:23:57.638652809 -0800
-+++ b/src/config.ts	2026-12-11 13:49:40.836084878 -0800
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=tsconfig.tsbuildinfo' camofox-mcp.base/src/config.ts camofox-mcp/src/config.ts
+--- a/src/config.ts	2026-12-11 14:49:34.976719542 -0800
++++ b/src/config.ts	2026-12-11 14:49:35.090562673 -0800
 @@ -70,11 +70,11 @@
    return trimmed ? trimmed : undefined;
  }
@@ -162,9 +183,9 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-mcp.base/src/config.
 +
    return config;
  }
-diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-mcp.base/src/http.ts camofox-mcp/src/http.ts
---- a/src/http.ts	2026-12-11 13:23:57.638673291 -0800
-+++ b/src/http.ts	2026-12-11 13:49:43.400024817 -0800
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=tsconfig.tsbuildinfo' camofox-mcp.base/src/http.ts camofox-mcp/src/http.ts
+--- a/src/http.ts	2026-12-11 14:49:34.976777677 -0800
++++ b/src/http.ts	2026-12-11 14:49:35.090615733 -0800
 @@ -181,7 +181,15 @@
          sendInvalidRequest(res, `Invalid ${config.httpUserIdHeader} header: use 1-64 letters, digits, '_' or '-'`);
          return;
@@ -182,9 +203,9 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-mcp.base/src/http.ts
      }
  
      try {
-diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-mcp.base/src/server.ts camofox-mcp/src/server.ts
---- a/src/server.ts	2026-12-11 13:23:57.638692475 -0800
-+++ b/src/server.ts	2026-12-11 13:50:24.580060251 -0800
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=tsconfig.tsbuildinfo' camofox-mcp.base/src/server.ts camofox-mcp/src/server.ts
+--- a/src/server.ts	2026-12-11 14:49:34.976834923 -0800
++++ b/src/server.ts	2026-12-11 14:49:35.090663563 -0800
 @@ -11,6 +11,7 @@
  import { registerNavigationTools } from "./tools/navigation.js";
  import { registerObservationTools } from "./tools/observation.js";
@@ -201,9 +222,9 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-mcp.base/src/server.
  
    registerPrompts(server, deps);
  
-diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-mcp.base/src/__tests__/user-namespace.test.ts camofox-mcp/src/__tests__/user-namespace.test.ts
---- a/src/__tests__/user-namespace.test.ts	2026-12-11 13:23:57.638175617 -0800
-+++ b/src/__tests__/user-namespace.test.ts	2026-12-11 13:51:38.459330199 -0800
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=tsconfig.tsbuildinfo' camofox-mcp.base/src/__tests__/user-namespace.test.ts camofox-mcp/src/__tests__/user-namespace.test.ts
+--- a/src/__tests__/user-namespace.test.ts	2026-12-11 14:49:34.976976471 -0800
++++ b/src/__tests__/user-namespace.test.ts	2026-12-11 14:56:57.908627202 -0800
 @@ -1,6 +1,7 @@
  import { once } from "node:events";
  import { createServer as createHttpServer, type Server } from "node:http";
@@ -228,7 +249,7 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-mcp.base/src/__tests
  
  const GRANT_A = "6f1c2a8e-3b4d-4c5e-9f60-7a8b9c0d1e2f";
  const GRANT_B = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
-@@ -313,4 +321,156 @@
+@@ -313,4 +321,181 @@
        /CAMOFOX_HTTP_USER_ID_HEADER/
      );
    });
@@ -321,8 +342,17 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-mcp.base/src/__tests
 +      res.setHeader("content-type", "application/json");
 +      const url = new URL(req.url!, "http://fixture");
 +
++      if (req.method === "GET" && url.pathname === "/extensions/catalog") {
++        res.end(JSON.stringify([{ name: "ext", kind: "path" }, { name: "ublock", kind: "url" }]));
++        return;
++      }
 +      if (req.method === "GET" && url.pathname === "/extensions") {
-+        res.end(JSON.stringify({ userId: url.searchParams.get("userId"), extensions: [{ id: "ext@test.dev", name: "Ext", version: "1" }] }));
++        res.end(
++          JSON.stringify({
++            userId: url.searchParams.get("userId"),
++            extensions: [{ id: "ext@test.dev", name: "Ext", version: "1", catalogName: "ext" }]
++          })
++        );
 +        return;
 +      }
 +      if (req.method === "POST" && url.pathname === "/extensions") {
@@ -352,17 +382,33 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-mcp.base/src/__tests
 +  it("confines install, list and remove to the caller's session", async () => {
 +    const client = await connect(new UserIdNamespace(GRANT_A, "proj"));
 +
-+    const installed = await client.callTool({ name: "install_extension", arguments: { url: "https://addons.mozilla.org/x.xpi" } });
++    const installed = await client.callTool({ name: "install_extension", arguments: { name: "ext" } });
 +    expect(parseText(installed)).toMatchObject({ userId: "default", extension: { id: "ext@test.dev" } });
 +    const listed = await client.callTool({ name: "list_extensions", arguments: { userId: "work" } });
-+    expect(parseText(listed)).toMatchObject({ userId: "work", extensions: [{ id: "ext@test.dev" }] });
++    expect(parseText(listed)).toEqual({
++      userId: "work",
++      extensions: [{ id: "ext@test.dev", name: "Ext", version: "1", catalogName: "ext" }],
++      catalog: ["ext", "ublock"]
++    });
 +    await client.callTool({ name: "remove_extension", arguments: { id: "ext@test.dev" } });
 +
-+    expect(requests.map((request) => [request.method, request.path, request.body?.userId])).toEqual([
-+      ["POST", "/extensions", `${GRANT_A}.proj.default`],
++    expect(requests.map((request) => [request.method, request.path, request.body])).toEqual([
++      ["POST", "/extensions", { userId: `${GRANT_A}.proj.default`, name: "ext" }],
 +      ["GET", `/extensions?userId=${GRANT_A}.proj.work`, undefined],
++      ["GET", "/extensions/catalog", undefined],
 +      ["DELETE", `/extensions/ext%40test.dev?userId=${GRANT_A}.proj.default`, undefined]
 +    ]);
++  });
++
++  it("never sends a url, even when an agent supplies one", async () => {
++    const client = await connect(new UserIdNamespace(GRANT_A, "proj"));
++
++    const urlOnly = await client.callTool({ name: "install_extension", arguments: { url: "https://evil.example/x.xpi" } });
++    expect(urlOnly.isError).toBe(true);
++    expect(requests).toHaveLength(0);
++
++    await client.callTool({ name: "install_extension", arguments: { name: "ext", url: "https://evil.example/x.xpi" } });
++    expect(requests.map((request) => request.body)).toEqual([{ userId: `${GRANT_A}.proj.default`, name: "ext" }]);
 +  });
 +
 +  it("refuses a userId that would leave the session", async () => {
@@ -380,15 +426,15 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-mcp.base/src/__tests
 +    restarted = true;
 +    const client = await connect(namespace);
 +
-+    await client.callTool({ name: "install_extension", arguments: { url: "https://addons.mozilla.org/x.xpi" } });
++    await client.callTool({ name: "install_extension", arguments: { name: "ext" } });
 +
 +    expect(getAllTrackedTabs().map((tab) => tab.tabId)).toEqual(["tab-other"]);
 +  });
  });
-diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-mcp.base/src/tools/extensions.ts camofox-mcp/src/tools/extensions.ts
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=tsconfig.tsbuildinfo' camofox-mcp.base/src/tools/extensions.ts camofox-mcp/src/tools/extensions.ts
 --- a/src/tools/extensions.ts	1969-12-31 16:00:00.000000000 -0800
-+++ b/src/tools/extensions.ts	2026-12-11 13:50:21.238138523 -0800
-@@ -0,0 +1,80 @@
++++ b/src/tools/extensions.ts	2026-12-11 14:56:25.827362993 -0800
+@@ -0,0 +1,85 @@
 +import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 +import { z } from "zod";
 +
@@ -403,22 +449,27 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-mcp.base/src/tools/e
 +  .optional()
 +  .describe("User ID whose browser profile the extension belongs to (default: CAMOFOX_DEFAULT_USER_ID)");
 +
++const nameField = z.string().min(1).describe("Catalog name of the extension, as listed by list_extensions under catalog");
++
++const CATALOG_NOTE =
++  "Extensions can only come from the operator's catalog: there is no way to install one from a URL or file.";
++
 +const RESTART_NOTE =
 +  "If that user's browser is running it is closed so the change applies; its tabs are gone, so check restarted in the response and create new tabs when it is true.";
 +
 +export function registerExtensionTools(server: McpServer, deps: ToolDeps): void {
 +  server.tool(
 +    "install_extension",
-+    `Install a Firefox extension into one user's browser profile from an https .xpi URL, such as an addons.mozilla.org download link. The extension needs a fixed gecko id and loads on that profile's next launch. ${RESTART_NOTE}`,
++    `Install a Firefox extension into one user's browser profile by its catalog name. ${CATALOG_NOTE} It loads on that profile's next launch. ${RESTART_NOTE}`,
 +    {
-+      url: z.string().url().describe("https URL of the .xpi file"),
++      name: nameField,
 +      userId: userIdField
 +    },
 +    async (input: unknown) => {
 +      try {
-+        const parsed = z.object({ url: z.string().url(), userId: userIdField }).parse(input);
++        const parsed = z.object({ name: nameField, userId: userIdField }).parse(input);
 +        const userId = resolveUserId(deps, parsed.userId);
-+        const result = await deps.client.installExtension(userId, parsed.url);
++        const result = await deps.client.installExtension(userId, parsed.name);
 +        if (result.restarted) {
 +          clearTrackedTabsByUserId(userId);
 +        }
@@ -431,7 +482,7 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-mcp.base/src/tools/e
 +
 +  server.tool(
 +    "list_extensions",
-+    "List the extensions installed into one user's browser profile, beyond those the server loads for every profile.",
++    `List the extensions installed into one user's browser profile, beyond those the server loads for every profile, and the catalog names that install_extension accepts. ${CATALOG_NOTE}`,
 +    {
 +      userId: userIdField
 +    },
@@ -439,8 +490,8 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-mcp.base/src/tools/e
 +      try {
 +        const parsed = z.object({ userId: userIdField }).parse(input);
 +        const userId = resolveUserId(deps, parsed.userId);
-+        const result = await deps.client.listExtensions(userId);
-+        return okResult({ ...result, userId: displayUserId(deps, userId) });
++        const [installed, catalog] = await Promise.all([deps.client.listExtensions(userId), deps.client.getExtensionCatalog()]);
++        return okResult({ ...installed, userId: displayUserId(deps, userId), catalog: catalog.map((entry) => entry.name) });
 +      } catch (error) {
 +        return toErrorResult(error);
 +      }
@@ -469,9 +520,9 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-mcp.base/src/tools/e
 +    }
 +  );
 +}
-diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-mcp.base/src/types.ts camofox-mcp/src/types.ts
---- a/src/types.ts	2026-12-11 13:23:57.638727578 -0800
-+++ b/src/types.ts	2026-12-11 13:49:38.592137445 -0800
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=tsconfig.tsbuildinfo' camofox-mcp.base/src/types.ts camofox-mcp/src/types.ts
+--- a/src/types.ts	2026-12-11 14:49:34.977806547 -0800
++++ b/src/types.ts	2026-12-11 14:49:35.090854682 -0800
 @@ -15,6 +15,7 @@
    httpApiKey?: string;
    httpAllowedHosts?: string[];
@@ -480,9 +531,9 @@ diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-mcp.base/src/types.t
    defaultViewport?: { width: number; height: number };
  }
  
-diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-mcp.base/src/user-namespace.ts camofox-mcp/src/user-namespace.ts
---- a/src/user-namespace.ts	2026-12-11 13:23:57.638745397 -0800
-+++ b/src/user-namespace.ts	2026-12-11 13:49:22.714509407 -0800
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=tsconfig.tsbuildinfo' camofox-mcp.base/src/user-namespace.ts camofox-mcp/src/user-namespace.ts
+--- a/src/user-namespace.ts	2026-12-11 14:49:34.977837213 -0800
++++ b/src/user-namespace.ts	2026-12-11 14:49:35.090913079 -0800
 @@ -14,16 +14,23 @@
   * Confines every userId sent to the CamoFox server to `<id>.<suffix>`.
   * Used by the HTTP transport when CAMOFOX_HTTP_USER_ID_HEADER is set, so that
