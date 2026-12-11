@@ -12,8 +12,8 @@
     src = fetchFromGitHub {
       owner = "tidewave-ai";
       repo = "tidewave_app";
-      rev = "v1.1.0";
-      hash = "sha256-StSLfM8gVPhfSp/T1C2uyhPqgUreD7N54u6Psh6yZH0=";
+      rev = "v1.2.1";
+      hash = "sha256-7S0nXk7pvLv9NLBIUkGuzbJNFNEeqUQyf77b1rtKtL0=";
     };
     patches = [
       ./remove-src-tauri-from-workspace.patch
@@ -29,11 +29,11 @@
 in
   rustPlatform.buildRustPackage rec {
     pname = "tidewave-cli";
-    version = "1.1.0";
+    version = "1.2.1";
 
     inherit src;
 
-    cargoHash = "sha256-Q/7dUvje1jrNA20+6y+GEPKERITIW+bTtU8st67ZPag=";
+    cargoHash = "sha256-lsy+JrL7ND6ayV+UhvyCdygKWhDMVXWCiXtU8MCYvDo=";
 
     # Build only the CLI crate from the workspace
     buildAndTestSubdir = "tidewave-cli";
