@@ -58,6 +58,9 @@ in
       ./close-race.patch
       # CAMOFOX_FIREFOX_PREFS, a JSON object of Firefox prefs for every launch.
       ./firefox-prefs.patch
+      # Extensions for a single userId under CAMOFOX_ADDONS_DIR/profiles, with
+      # /extensions routes to install them from an https .xpi, list and remove.
+      ./profile-extensions.patch
     ];
 
     # The postinstall downloads Camoufox; swagger-ui-dist's pulls in Scarf

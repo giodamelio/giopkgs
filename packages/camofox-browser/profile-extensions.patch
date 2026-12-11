@@ -1,0 +1,918 @@
+diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-browser.base/README.md camofox-browser/README.md
+--- a/README.md	2026-12-11 13:31:42.583494887 -0800
++++ b/README.md	2026-12-11 13:40:20.708232641 -0800
+@@ -645,6 +645,20 @@
+ | GET | `/snapshot?userId=...&targetId=...` | Snapshot (OpenClaw response shape) | Query: `userId` + `targetId` | None |
+ | POST | `/act` | Combined actions (`click`, `type`, `press`, `scroll`, `scrollIntoView`, `hover`, `wait`, `close`, `extractStructured`) | Body: `userId` + `targetId` + `kind` | Conditional: `Authorization: Bearer $CAMOFOX_API_KEY` |
+ 
++### Per-profile extensions
++
++Addon directories at the top level of `CAMOFOX_ADDONS_DIR` load into every profile. Directories under `CAMOFOX_ADDONS_DIR/profiles/<profile>/` load only into the browser for that userId, where `<profile>` is the directory name of the userId's profile under `CAMOFOX_PROFILES_DIR`.
++
++| Method | Endpoint | Purpose |
++|---|---|---|
++| GET | `/extensions?userId=...` | List the extensions installed for a userId |
++| POST | `/extensions` | Install an extension from `{ "userId", "url" }` |
++| DELETE | `/extensions/:id?userId=...` | Remove an extension by its gecko id |
++
++The install URL must be https and point to an `.xpi`, such as an `addons.mozilla.org` download link. The server follows up to five redirects and applies the same checks to each hop: https only, `CAMOFOX_EXTENSION_URL_ALLOWLIST` when set, and the private-network rules that govern navigation. Downloads are capped at 64 MiB and 256 MiB unpacked. The manifest must set `browser_specific_settings.gecko.id` (or the older `applications.gecko.id`), because Firefox keys an extension's storage by that id. The extension is installed into a directory named after the id, replacing any earlier version.
++
++Extensions load when a browser launches. If the userId has a running browser, an install or removal closes it, its tabs are lost, and the response has `restarted: true`. The next request relaunches the browser with the new set. To keep extension storage across launches, set `CAMOFOX_FIREFOX_PREFS` to `{"extensions.webextensions.keepStorageOnUninstall": true, "extensions.webextensions.keepUuidOnUninstall": true}`.
++
+ ### Network capture
+ 
+ Set `networkCapture: {}` on `POST /tabs` or `POST /tabs/open` to record metadata before the tab's first navigation. The response includes a private `networkKey`. Use `networkCapture: { "start": false }` to reserve a key and start recording on demand. OpenClaw's `POST /tabs/open` uses the existing canonical profile.
+@@ -912,6 +926,7 @@
+ | `CAMOFOX_COOKIES_DIR` | `~/.camofox/cookies` | Directory used by the OpenClaw plugin cookie tool |
+ | `CAMOFOX_PROFILES_DIR` | `~/.camofox/profiles` | Profile storage directory (persistent per-user Firefox profiles) |
+ | `CAMOFOX_FIREFOX_PREFS` | (empty) | JSON object of Firefox pref name to string, integer or boolean, applied to every browser launch and taking precedence over Camoufox's own defaults. Invalid JSON or value types stop startup. Example: `{"extensions.webextensions.keepStorageOnUninstall": true, "extensions.webextensions.keepUuidOnUninstall": true}` keeps extension storage across sessions. |
++| `CAMOFOX_EXTENSION_URL_ALLOWLIST` | (empty) | Comma-separated hostnames that `POST /extensions` may download from, checked on every redirect hop, for example `addons.mozilla.org`. When unset, any public https host is allowed. |
+ | `CAMOFOX_DOWNLOADS_DIR` | `~/.camofox/downloads` | Download artifact directory |
+ | `CAMOFOX_DOWNLOAD_TTL_MS` | `86400000` | Download metadata retention TTL |
+ | `CAMOFOX_MAX_DOWNLOAD_SIZE_MB` | `100` | Max single download size |
+diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-browser.base/src/routes/extensions.ts camofox-browser/src/routes/extensions.ts
+--- a/src/routes/extensions.ts	1969-12-31 16:00:00.000000000 -0800
++++ b/src/routes/extensions.ts	2026-12-11 13:38:10.500300912 -0800
+@@ -0,0 +1,94 @@
++import { Router, type Request, type Response } from 'express';
++
++import { isAuthorizedWithApiKey } from '../middleware/auth';
++import { safeError } from '../middleware/errors';
++import { log } from '../middleware/logging';
++import { contextPool } from '../services/context-pool';
++import {
++	ExtensionError,
++	installExtension,
++	listExtensions,
++	profileAddonsDir,
++	removeExtension,
++} from '../services/extensions';
++import { closeSessionsForUser, normalizeUserId } from '../services/session';
++import { validateNavigationUrl } from '../services/tab';
++import { loadConfig } from '../utils/config';
++
++const router = Router();
++const CONFIG = loadConfig();
++
++function requireUserId(value: unknown): string {
++	if (typeof value !== 'string' || !value.trim() || value.length > 256) {
++		throw new ExtensionError(400, 'userId is required');
++	}
++	return normalizeUserId(value);
++}
++
++function hasLiveContext(userId: string): boolean {
++	for (const entry of contextPool.getPoolEntries().values()) {
++		if (entry.userId === userId) return true;
++	}
++	return false;
++}
++
++// Addons are only read at launch, so a live context is closed and relaunches
++// with the new set on its next use.
++async function applyToLiveContext(userId: string): Promise<{ restarted: boolean; message: string }> {
++	if (!hasLiveContext(userId)) {
++		return { restarted: false, message: 'Takes effect when the browser for this userId next launches.' };
++	}
++	await closeSessionsForUser(userId, { clearProfiles: false });
++	return {
++		restarted: true,
++		message: 'The running browser for this userId was closed to apply the change; open tabs are gone and the next request relaunches it.',
++	};
++}
++
++function extensionRoute(action: (req: Request, res: Response) => Promise<void>) {
++	return async (req: Request, res: Response): Promise<void> => {
++		if (CONFIG.apiKey && !isAuthorizedWithApiKey(req, CONFIG.apiKey)) {
++			res.status(403).json({ error: 'Forbidden' });
++			return;
++		}
++		try {
++			await action(req, res);
++		} catch (err) {
++			if (err instanceof ExtensionError) {
++				res.status(err.statusCode).json({ error: err.message });
++				return;
++			}
++			log('error', 'extension operation failed', { error: err instanceof Error ? err.message : String(err) });
++			res.status(500).json({ error: safeError(err) });
++		}
++	};
++}
++
++router.get('/extensions', extensionRoute(async (req, res) => {
++	const userId = requireUserId(req.query.userId);
++	res.json({ userId, extensions: listExtensions(profileAddonsDir(CONFIG.addonsDir, CONFIG.profilesDir, userId)) });
++}));
++
++router.post('/extensions', extensionRoute(async (req, res) => {
++	const userId = requireUserId(req.body?.userId);
++	const url = req.body?.url;
++	if (typeof url !== 'string' || !url.trim()) {
++		throw new ExtensionError(400, 'url is required');
++	}
++	const extension = await installExtension(profileAddonsDir(CONFIG.addonsDir, CONFIG.profilesDir, userId), url.trim(), {
++		allowlist: CONFIG.extensionUrlAllowlist,
++		validateUrl: (candidate) => validateNavigationUrl(candidate),
++	});
++	log('info', 'extension installed', { userId, id: extension.id, version: extension.version });
++	res.json({ ok: true, userId, extension, ...(await applyToLiveContext(userId)) });
++}));
++
++router.delete('/extensions/:id', extensionRoute(async (req, res) => {
++	const userId = requireUserId(req.query.userId);
++	const id = String(req.params.id);
++	removeExtension(profileAddonsDir(CONFIG.addonsDir, CONFIG.profilesDir, userId), id);
++	log('info', 'extension removed', { userId, id });
++	res.json({ ok: true, userId, id, ...(await applyToLiveContext(userId)) });
++}));
++
++export default router;
+diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-browser.base/src/server.ts camofox-browser/src/server.ts
+--- a/src/server.ts	2026-12-11 13:23:54.278056388 -0800
++++ b/src/server.ts	2026-12-11 13:37:57.936597330 -0800
+@@ -6,6 +6,7 @@
+ import openclawRoutes from './routes/openclaw';
+ import networkRoutes from './routes/network';
+ import docsRoutes from './routes/docs';
++import extensionRoutes from './routes/extensions';
+ import { installCrashHandlers, safeError } from './middleware/errors';
+ import { loggingMiddleware, log, startStatsBeacon } from './middleware/logging';
+ import { createLifecycleActivityMiddleware } from './middleware/lifecycle-activity';
+@@ -43,6 +44,7 @@
+ app.use(openclawRoutes);
+ app.use(docsRoutes);
+ app.use(networkRoutes);
++app.use(extensionRoutes);
+ 
+ // Fallback error middleware (routes largely handle their own errors to preserve legacy behavior)
+ app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-browser.base/src/services/addons.ts camofox-browser/src/services/addons.ts
+--- a/src/services/addons.ts	2026-12-11 13:23:57.632456133 -0800
++++ b/src/services/addons.ts	2026-12-11 13:40:58.154351373 -0800
+@@ -5,11 +5,30 @@
+ import { DefaultAddons, downloadAndExtract } from 'camoufox-js/dist/addons.js';
+ 
+ import { log } from '../middleware/logging';
++import { PROFILE_ADDONS_DIRNAME, profileAddonsDir } from './extensions';
+ 
+ // camoufox-js would download its default addons into CAMOUFOX_INSTALL_DIR,
+ // which is read-only when the browser comes from a package. They go into the
+ // writable addons dir instead, beside any addons placed there by hand.
+-export async function resolveAddons(addonsDir: string): Promise<{ addons: string[]; exclude_addons: (keyof typeof DefaultAddons)[] }> {
++function extractedAddonDirs(dir: string): string[] {
++	const addons: string[] = [];
++	for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
++		if (entry.name.startsWith('.')) continue;
++		if (!entry.isDirectory()) {
++			log('warn', 'ignoring addons dir entry that is not an extracted addon directory', { dir, entry: entry.name });
++			continue;
++		}
++		addons.push(path.join(dir, entry.name));
++	}
++	return addons;
++}
++
++// Top-level addons load into every profile; those in the launching user's
++// profileAddonsDir only into that user's browser.
++export async function resolveAddons(
++	addonsDir: string,
++	profile?: { profilesDir: string; userId: string },
++): Promise<{ addons: string[]; exclude_addons: (keyof typeof DefaultAddons)[] }> {
+ 	for (const [name, url] of Object.entries(DefaultAddons)) {
+ 		const dest = path.join(addonsDir, name);
+ 		if (fs.existsSync(dest)) continue;
+@@ -28,14 +47,13 @@
+ 		}
+ 	}
+ 
+-	const addons: string[] = [];
+-	for (const entry of fs.readdirSync(addonsDir, { withFileTypes: true })) {
+-		if (entry.name.startsWith('.')) continue;
+-		if (!entry.isDirectory()) {
+-			log('warn', 'ignoring addons dir entry that is not an extracted addon directory', { entry: entry.name });
+-			continue;
++	const profilesRoot = path.join(addonsDir, PROFILE_ADDONS_DIRNAME);
++	const addons = extractedAddonDirs(addonsDir).filter((dir) => dir !== profilesRoot);
++	if (profile) {
++		const profileDir = profileAddonsDir(addonsDir, profile.profilesDir, profile.userId);
++		if (fs.existsSync(profileDir)) {
++			addons.push(...extractedAddonDirs(profileDir));
+ 		}
+-		addons.push(path.join(addonsDir, entry.name));
+ 	}
+ 	return { addons, exclude_addons: Object.keys(DefaultAddons) as (keyof typeof DefaultAddons)[] };
+ }
+diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-browser.base/src/services/context-pool.ts camofox-browser/src/services/context-pool.ts
+--- a/src/services/context-pool.ts	2026-12-11 13:31:17.993081480 -0800
++++ b/src/services/context-pool.ts	2026-12-11 13:40:51.638504687 -0800
+@@ -650,7 +650,7 @@
+ 				proxy: proxy ?? undefined,
+ 				geoip: !!proxy,
+ 				fingerprint,
+-				...(await resolveAddons(CONFIG.addonsDir)),
++				...(await resolveAddons(CONFIG.addonsDir, { profilesDir: CONFIG.profilesDir, userId })),
+ 			});
+ 
+ 			const persistentOptions: PersistentContextOptions = {
+diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-browser.base/src/services/extensions.ts camofox-browser/src/services/extensions.ts
+--- a/src/services/extensions.ts	1969-12-31 16:00:00.000000000 -0800
++++ b/src/services/extensions.ts	2026-12-11 13:37:05.351838758 -0800
+@@ -0,0 +1,209 @@
++import crypto from 'node:crypto';
++import fs from 'node:fs';
++import path from 'node:path';
++
++import AdmZip from 'adm-zip';
++
++import { defaultProfileKeyForUserId, profileDirForProfileKey } from '../utils/profile-path';
++
++export const PROFILE_ADDONS_DIRNAME = 'profiles';
++
++const MAX_XPI_BYTES = 64 * 1024 * 1024;
++const MAX_EXTRACTED_BYTES = 256 * 1024 * 1024;
++const MAX_ENTRIES = 20_000;
++const MAX_REDIRECTS = 5;
++const DOWNLOAD_TIMEOUT_MS = 60_000;
++// Firefox's own add-on ID rule: a GUID in braces or an email-like string.
++const GECKO_ID = /^(\{[0-9a-f-]{36}\}|[a-z0-9-._]*@[a-z0-9-._]+)$/i;
++
++export class ExtensionError extends Error {
++	constructor(readonly statusCode: number, message: string) {
++		super(message);
++	}
++}
++
++export interface InstalledExtension {
++	id: string;
++	name?: string;
++	version?: string;
++	error?: string;
++}
++
++export interface InstallOptions {
++	allowlist: string[] | null;
++	// Returns an error message for a URL the server must not fetch.
++	validateUrl: (url: string) => Promise<string | null>;
++	fetchImpl?: typeof fetch;
++}
++
++/**
++ * Extensions for one userId live under <addonsDir>/profiles/<basename>, where
++ * <basename> is the directory name of that user's default profile.
++ */
++export function profileAddonsDir(addonsDir: string, profilesDir: string, userId: string): string {
++	const basename = path.basename(profileDirForProfileKey(profilesDir, defaultProfileKeyForUserId(userId)));
++	return path.join(addonsDir, PROFILE_ADDONS_DIRNAME, basename);
++}
++
++function assertGeckoId(id: unknown): string {
++	if (typeof id !== 'string' || !GECKO_ID.test(id) || id.startsWith('.') || id.length > 255) {
++		throw new ExtensionError(400, `Invalid extension id: ${JSON.stringify(id)}`);
++	}
++	return id;
++}
++
++function readExtension(dir: string): InstalledExtension {
++	let manifest: any;
++	try {
++		manifest = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
++	} catch (err) {
++		throw new ExtensionError(400, `Not a WebExtension: cannot read manifest.json (${err instanceof Error ? err.message : String(err)})`);
++	}
++	const id = manifest?.browser_specific_settings?.gecko?.id ?? manifest?.applications?.gecko?.id;
++	if (id === undefined) {
++		// Without a fixed id Firefox assigns a new one at every temporary install,
++		// and the extension's storage is keyed by it.
++		throw new ExtensionError(400, 'Extension manifest must set browser_specific_settings.gecko.id');
++	}
++	return {
++		id: assertGeckoId(id),
++		...(typeof manifest.name === 'string' ? { name: manifest.name } : {}),
++		...(typeof manifest.version === 'string' ? { version: manifest.version } : {}),
++	};
++}
++
++async function assertFetchable(url: string, options: InstallOptions): Promise<URL> {
++	let parsed: URL;
++	try {
++		parsed = new URL(url);
++	} catch {
++		throw new ExtensionError(400, `Invalid URL: ${url}`);
++	}
++	if (parsed.protocol !== 'https:') {
++		throw new ExtensionError(400, `Extension URLs must use https (got: ${parsed.protocol})`);
++	}
++	if (options.allowlist && !options.allowlist.includes(parsed.hostname.toLowerCase())) {
++		throw new ExtensionError(403, `Extension downloads from ${parsed.hostname} are not allowed by CAMOFOX_EXTENSION_URL_ALLOWLIST`);
++	}
++	const blocked = await options.validateUrl(parsed.toString());
++	if (blocked) {
++		throw new ExtensionError(400, blocked);
++	}
++	return parsed;
++}
++
++// Redirects are followed by hand so every hop is held to the same rules.
++async function downloadXpi(url: string, options: InstallOptions): Promise<Buffer> {
++	const fetchImpl = options.fetchImpl ?? fetch;
++	let current = url;
++	for (let hop = 0; ; hop += 1) {
++		const target = await assertFetchable(current, options);
++		const response = await fetchImpl(target, { redirect: 'manual', signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
++		if ([301, 302, 303, 307, 308].includes(response.status)) {
++			const location = response.headers.get('location');
++			if (!location) throw new ExtensionError(502, `Redirect from ${target.hostname} has no Location header`);
++			if (hop >= MAX_REDIRECTS) throw new ExtensionError(502, `Too many redirects downloading ${url}`);
++			current = new URL(location, target).toString();
++			continue;
++		}
++		if (!response.ok || !response.body) {
++			throw new ExtensionError(502, `Extension download failed: HTTP ${response.status}`);
++		}
++		const declared = Number(response.headers.get('content-length'));
++		if (declared > MAX_XPI_BYTES) {
++			throw new ExtensionError(413, `Extension is larger than ${MAX_XPI_BYTES} bytes`);
++		}
++		const chunks: Buffer[] = [];
++		let size = 0;
++		for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
++			size += chunk.byteLength;
++			if (size > MAX_XPI_BYTES) {
++				throw new ExtensionError(413, `Extension is larger than ${MAX_XPI_BYTES} bytes`);
++			}
++			chunks.push(Buffer.from(chunk));
++		}
++		return Buffer.concat(chunks);
++	}
++}
++
++export function extractXpi(buffer: Buffer, dest: string): void {
++	let zip: AdmZip;
++	try {
++		zip = new AdmZip(buffer);
++	} catch (err) {
++		throw new ExtensionError(400, `Extension is not a valid zip archive: ${err instanceof Error ? err.message : String(err)}`);
++	}
++	const entries = zip.getEntries();
++	if (entries.length > MAX_ENTRIES) {
++		throw new ExtensionError(400, `Extension archive has more than ${MAX_ENTRIES} entries`);
++	}
++	const root = path.resolve(dest);
++	let total = 0;
++	const planned: Array<{ entry: AdmZip.IZipEntry; target: string }> = [];
++	for (const entry of entries) {
++		const name = entry.entryName;
++		const target = path.resolve(root, name);
++		if (name.includes('\\') || path.posix.isAbsolute(name) || name.split('/').includes('..') || !target.startsWith(root + path.sep)) {
++			throw new ExtensionError(400, `Extension archive entry escapes its directory: ${JSON.stringify(name)}`);
++		}
++		total += entry.header.size;
++		if (total > MAX_EXTRACTED_BYTES) {
++			throw new ExtensionError(400, `Extension unpacks to more than ${MAX_EXTRACTED_BYTES} bytes`);
++		}
++		planned.push({ entry, target });
++	}
++	fs.mkdirSync(root, { recursive: true });
++	for (const { entry, target } of planned) {
++		if (entry.isDirectory) {
++			fs.mkdirSync(target, { recursive: true });
++			continue;
++		}
++		fs.mkdirSync(path.dirname(target), { recursive: true });
++		fs.writeFileSync(target, entry.getData());
++	}
++}
++
++export async function installExtension(dir: string, url: string, options: InstallOptions): Promise<InstalledExtension> {
++	const buffer = await downloadXpi(url, options);
++	fs.mkdirSync(dir, { recursive: true });
++	const staging = path.join(dir, `.staging-${crypto.randomUUID()}`);
++	try {
++		extractXpi(buffer, staging);
++		const extension = readExtension(staging);
++		const target = path.join(dir, extension.id);
++		if (fs.existsSync(target)) {
++			const previous = path.join(dir, `.previous-${crypto.randomUUID()}`);
++			fs.renameSync(target, previous);
++			fs.renameSync(staging, target);
++			fs.rmSync(previous, { recursive: true, force: true });
++		} else {
++			fs.renameSync(staging, target);
++		}
++		return extension;
++	} finally {
++		fs.rmSync(staging, { recursive: true, force: true });
++	}
++}
++
++export function listExtensions(dir: string): InstalledExtension[] {
++	if (!fs.existsSync(dir)) return [];
++	const extensions: InstalledExtension[] = [];
++	for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
++		if (entry.name.startsWith('.') || !entry.isDirectory()) continue;
++		try {
++			// The directory name is what removeExtension takes, even for a hand-placed addon.
++			extensions.push({ ...readExtension(path.join(dir, entry.name)), id: entry.name });
++		} catch (err) {
++			extensions.push({ id: entry.name, error: err instanceof Error ? err.message : String(err) });
++		}
++	}
++	return extensions;
++}
++
++export function removeExtension(dir: string, id: string): void {
++	const target = path.join(dir, assertGeckoId(id));
++	if (!fs.existsSync(target)) {
++		throw new ExtensionError(404, `Extension ${id} is not installed for this profile`);
++	}
++	fs.rmSync(target, { recursive: true, force: true });
++}
+diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-browser.base/src/utils/config.ts camofox-browser/src/utils/config.ts
+--- a/src/utils/config.ts	2026-12-11 13:31:16.015128689 -0800
++++ b/src/utils/config.ts	2026-12-11 13:36:31.334642559 -0800
+@@ -88,6 +88,7 @@
+   CAMOFOX_ALLOW_WEBGL?: string;
+   CAMOFOX_BLOCK_WEBRTC?: string;
+   CAMOFOX_FIREFOX_PREFS?: string;
++  CAMOFOX_EXTENSION_URL_ALLOWLIST?: string;
+   CAMOFOX_SCREEN_WIDTH?: string;
+   CAMOFOX_SCREEN_HEIGHT?: string;
+   CAMOFOX_HUMANIZE?: string;
+@@ -109,6 +110,8 @@
+   profilesDir: string;
+   profileUpgrade: boolean;
+   firefoxPrefs: Record<string, FirefoxPrefValue>;
++  // Hostnames extensions may be downloaded from; null allows any public https host.
++  extensionUrlAllowlist: string[] | null;
+   downloadsDir: string;
+   addonsDir: string;
+   downloadTtlMs: number;
+@@ -212,6 +215,7 @@
+   CAMOFOX_ALLOW_WEBGL?: string;
+   CAMOFOX_BLOCK_WEBRTC?: string;
+   CAMOFOX_FIREFOX_PREFS?: string;
++  CAMOFOX_EXTENSION_URL_ALLOWLIST?: string;
+   CAMOFOX_SCREEN_WIDTH?: string;
+   CAMOFOX_SCREEN_HEIGHT?: string;
+   CAMOFOX_HUMANIZE?: string;
+@@ -323,6 +327,19 @@
+   return parsed as Record<string, FirefoxPrefValue>;
+ }
+ 
++function parseExtensionUrlAllowlist(raw: string | undefined): string[] | null {
++  if (raw === undefined || raw.trim() === '') return null;
++  const hosts = raw.split(',').map((host) => host.trim().toLowerCase());
++  for (const host of hosts) {
++    if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/.test(host)) {
++      throw new Error(
++        `CAMOFOX_EXTENSION_URL_ALLOWLIST must be a comma-separated list of hostnames (got: ${JSON.stringify(host)})`,
++      );
++    }
++  }
++  return hosts;
++}
++
+ export function isLoopbackHost(host: string): boolean {
+   const normalized = host.trim().toLowerCase();
+   if (normalized === 'localhost' || normalized === '::1' || normalized === '[::1]') return true;
+@@ -393,6 +410,7 @@
+   const addonsDir = env.CAMOFOX_ADDONS_DIR || join(os.homedir(), '.camofox', 'addons');
+   const profileUpgrade = parseOptionalBoolean(env.CAMOFOX_PROFILE_UPGRADE) ?? false;
+   const firefoxPrefs = parseFirefoxPrefs(env.CAMOFOX_FIREFOX_PREFS);
++  const extensionUrlAllowlist = parseExtensionUrlAllowlist(env.CAMOFOX_EXTENSION_URL_ALLOWLIST);
+ 
+   // Ensure required directories exist (safe/recursive).
+   mkdirSync(cookiesDir, { recursive: true });
+@@ -472,6 +490,7 @@
+     profilesDir,
+     profileUpgrade,
+     firefoxPrefs,
++    extensionUrlAllowlist,
+     downloadsDir,
+     addonsDir,
+     downloadTtlMs,
+@@ -580,6 +599,7 @@
+       CAMOFOX_ALLOW_WEBGL: env.CAMOFOX_ALLOW_WEBGL,
+       CAMOFOX_BLOCK_WEBRTC: env.CAMOFOX_BLOCK_WEBRTC,
+       CAMOFOX_FIREFOX_PREFS: env.CAMOFOX_FIREFOX_PREFS,
++      CAMOFOX_EXTENSION_URL_ALLOWLIST: env.CAMOFOX_EXTENSION_URL_ALLOWLIST,
+       CAMOFOX_SCREEN_WIDTH: env.CAMOFOX_SCREEN_WIDTH,
+       CAMOFOX_SCREEN_HEIGHT: env.CAMOFOX_SCREEN_HEIGHT,
+       CAMOFOX_HUMANIZE: env.CAMOFOX_HUMANIZE,
+diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-browser.base/src/utils/profile-path.ts camofox-browser/src/utils/profile-path.ts
+--- a/src/utils/profile-path.ts	2026-12-11 13:23:54.279161948 -0800
++++ b/src/utils/profile-path.ts	2026-12-11 13:36:13.043075026 -0800
+@@ -27,6 +27,11 @@
+ 	}
+ }
+ 
++// Mirrors the session layer's user-scoped key, which decodeDefaultProfileUserId reverses.
++export function defaultProfileKeyForUserId(userId: string): string {
++	return `u:${Buffer.from(String(userId), 'utf16le').toString('base64url')}`;
++}
++
+ function internalProfileDirectoryName(profileKey: string): string {
+ 	const digest = createHash('sha256').update(profileKey, 'utf8').digest('hex');
+ 	return `profile-${digest}`;
+diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-browser.base/tests/unit/addons-profile.test.js camofox-browser/tests/unit/addons-profile.test.js
+--- a/tests/unit/addons-profile.test.js	1969-12-31 16:00:00.000000000 -0800
++++ b/tests/unit/addons-profile.test.js	2026-12-11 13:41:05.714173513 -0800
+@@ -0,0 +1,61 @@
++const fs = require('node:fs');
++const os = require('node:os');
++const path = require('node:path');
++
++const mockLog = jest.fn();
++jest.mock('../../dist/src/middleware/logging', () => ({
++  log: (...args) => mockLog(...args),
++}));
++
++const mockDownloadAndExtract = jest.fn();
++jest.mock('camoufox-js/dist/addons.js', () => ({
++  DefaultAddons: { UBO: 'https://addons.example/ubo.xpi' },
++  downloadAndExtract: (...args) => mockDownloadAndExtract(...args),
++}));
++
++const { DefaultAddons } = require('camoufox-js/dist/addons.js');
++const { resolveAddons } = require('../../dist/src/services/addons');
++
++let addonsDir;
++
++beforeEach(() => {
++  mockLog.mockClear();
++  addonsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'camofox-addons-'));
++  // Present default addons keep resolveAddons from downloading them.
++  for (const name of Object.keys(DefaultAddons)) {
++    fs.mkdirSync(path.join(addonsDir, name));
++  }
++  fs.mkdirSync(path.join(addonsDir, 'global-ext'));
++  fs.mkdirSync(path.join(addonsDir, 'profiles', 'alice', 'alice-ext@test.dev'), { recursive: true });
++  fs.mkdirSync(path.join(addonsDir, 'profiles', 'bob', 'bob-ext@test.dev'), { recursive: true });
++  fs.mkdirSync(path.join(addonsDir, 'profiles', 'alice', '.staging-123'));
++});
++
++afterEach(() => {
++  fs.rmSync(addonsDir, { recursive: true, force: true });
++});
++
++test('loads global addons plus only the launching profile\'s own', async () => {
++  const { addons } = await resolveAddons(addonsDir, { profilesDir: '/profiles', userId: 'alice' });
++
++  expect(mockDownloadAndExtract).not.toHaveBeenCalled();
++  expect(addons.sort()).toEqual(
++    [
++      ...Object.keys(DefaultAddons).map((name) => path.join(addonsDir, name)),
++      path.join(addonsDir, 'global-ext'),
++      path.join(addonsDir, 'profiles', 'alice', 'alice-ext@test.dev'),
++    ].sort(),
++  );
++});
++
++test('skips the profiles directory without warning about it', async () => {
++  const { addons } = await resolveAddons(addonsDir);
++
++  expect(addons).not.toContain(path.join(addonsDir, 'profiles'));
++  expect(mockLog).not.toHaveBeenCalledWith('warn', expect.anything(), expect.anything());
++});
++
++test('tolerates a profile with no extensions directory', async () => {
++  const { addons } = await resolveAddons(addonsDir, { profilesDir: '/profiles', userId: 'carol' });
++  expect(addons).toHaveLength(Object.keys(DefaultAddons).length + 1);
++});
+diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-browser.base/tests/unit/extension-routes.test.js camofox-browser/tests/unit/extension-routes.test.js
+--- a/tests/unit/extension-routes.test.js	1969-12-31 16:00:00.000000000 -0800
++++ b/tests/unit/extension-routes.test.js	2026-12-11 13:39:45.049072293 -0800
+@@ -0,0 +1,120 @@
++const fs = require('node:fs');
++const os = require('node:os');
++const path = require('node:path');
++
++const AdmZip = require('adm-zip');
++const express = require('express');
++const request = require('supertest');
++
++const mockRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'camofox-ext-routes-'));
++const mockPoolEntries = new Map();
++const mockCloseSessionsForUser = jest.fn(async () => {});
++
++jest.mock('../../dist/src/middleware/logging', () => ({ log: jest.fn() }));
++
++jest.mock('../../dist/src/utils/config', () => ({
++  loadConfig: () => ({
++    apiKey: 'secret',
++    addonsDir: require('node:path').join(mockRoot, 'addons'),
++    profilesDir: require('node:path').join(mockRoot, 'profiles'),
++    extensionUrlAllowlist: ['addons.mozilla.org'],
++  }),
++}));
++
++jest.mock('../../dist/src/services/context-pool', () => ({
++  contextPool: { getPoolEntries: () => new Map(mockPoolEntries) },
++}));
++
++jest.mock('../../dist/src/services/session', () => ({
++  closeSessionsForUser: (...args) => mockCloseSessionsForUser(...args),
++  normalizeUserId: (userId) => String(userId),
++}));
++
++jest.mock('../../dist/src/services/tab', () => ({
++  validateNavigationUrl: jest.fn(async () => null),
++}));
++
++const router = require('../../dist/src/routes/extensions').default;
++
++const app = express();
++app.use(express.json());
++app.use(router);
++
++const XPI_URL = 'https://addons.mozilla.org/firefox/downloads/file/1/example-1.0.xpi';
++
++function xpi() {
++  const zip = new AdmZip();
++  zip.addFile(
++    'manifest.json',
++    Buffer.from(JSON.stringify({ name: 'Example', version: '1.0', browser_specific_settings: { gecko: { id: 'example@test.dev' } } })),
++  );
++  return zip.toBuffer();
++}
++
++const auth = { Authorization: 'Bearer secret' };
++
++beforeEach(() => {
++  mockPoolEntries.clear();
++  mockCloseSessionsForUser.mockClear();
++  jest.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(xpi(), { status: 200 }));
++});
++
++afterEach(() => {
++  jest.restoreAllMocks();
++  fs.rmSync(path.join(mockRoot, 'addons'), { recursive: true, force: true });
++});
++
++afterAll(() => {
++  fs.rmSync(mockRoot, { recursive: true, force: true });
++});
++
++test('requires the API key', async () => {
++  const response = await request(app).get('/extensions').query({ userId: 'u' });
++  expect(response.status).toBe(403);
++});
++
++test('requires a userId', async () => {
++  const response = await request(app).post('/extensions').set(auth).send({ url: XPI_URL });
++  expect(response.status).toBe(400);
++});
++
++test('installs into the caller\'s profile without touching an idle browser', async () => {
++  const response = await request(app).post('/extensions').set(auth).send({ userId: 'grant.proj.default', url: XPI_URL });
++
++  expect(response.status).toBe(200);
++  expect(response.body).toMatchObject({ ok: true, extension: { id: 'example@test.dev' }, restarted: false });
++  expect(fs.existsSync(path.join(mockRoot, 'addons', 'profiles', 'grant.proj.default', 'example@test.dev', 'manifest.json'))).toBe(true);
++  expect(mockCloseSessionsForUser).not.toHaveBeenCalled();
++
++  const listed = await request(app).get('/extensions').set(auth).query({ userId: 'grant.proj.default' });
++  expect(listed.body.extensions).toEqual([{ id: 'example@test.dev', name: 'Example', version: '1.0' }]);
++  const other = await request(app).get('/extensions').set(auth).query({ userId: 'grant.other.default' });
++  expect(other.body.extensions).toEqual([]);
++});
++
++test('restarts a live browser for that userId only', async () => {
++  mockPoolEntries.set('u:live', { userId: 'live' });
++  mockPoolEntries.set('u:other', { userId: 'other' });
++
++  const response = await request(app).post('/extensions').set(auth).send({ userId: 'live', url: XPI_URL });
++
++  expect(response.body).toMatchObject({ ok: true, restarted: true });
++  expect(mockCloseSessionsForUser).toHaveBeenCalledTimes(1);
++  expect(mockCloseSessionsForUser).toHaveBeenCalledWith('live', { clearProfiles: false });
++});
++
++test('refuses a host outside the allowlist', async () => {
++  const response = await request(app).post('/extensions').set(auth).send({ userId: 'u', url: 'https://evil.example/x.xpi' });
++  expect(response.status).toBe(403);
++  expect(globalThis.fetch).not.toHaveBeenCalled();
++});
++
++test('removes an extension and reports a missing one as 404', async () => {
++  await request(app).post('/extensions').set(auth).send({ userId: 'u', url: XPI_URL });
++
++  const removed = await request(app).delete('/extensions/example@test.dev').set(auth).query({ userId: 'u' });
++  expect(removed.body).toMatchObject({ ok: true, id: 'example@test.dev', restarted: false });
++
++  const missing = await request(app).delete('/extensions/example@test.dev').set(auth).query({ userId: 'u' });
++  expect(missing.status).toBe(404);
++});
+diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-browser.base/tests/unit/extensions.test.js camofox-browser/tests/unit/extensions.test.js
+--- a/tests/unit/extensions.test.js	1969-12-31 16:00:00.000000000 -0800
++++ b/tests/unit/extensions.test.js	2026-12-11 13:38:56.944205735 -0800
+@@ -0,0 +1,208 @@
++const fs = require('node:fs');
++const os = require('node:os');
++const path = require('node:path');
++
++const AdmZip = require('adm-zip');
++
++const {
++  ExtensionError,
++  extractXpi,
++  installExtension,
++  listExtensions,
++  profileAddonsDir,
++  removeExtension,
++} = require('../../dist/src/services/extensions');
++const { profileDirForProfileKey, defaultProfileKeyForUserId } = require('../../dist/src/utils/profile-path');
++
++let root;
++let dir;
++
++function xpi(manifest, extraFiles = {}) {
++  const zip = new AdmZip();
++  zip.addFile('manifest.json', Buffer.from(JSON.stringify(manifest)));
++  for (const [name, content] of Object.entries(extraFiles)) {
++    zip.addFile(name, Buffer.from(content));
++  }
++  return zip.toBuffer();
++}
++
++const MANIFEST = {
++  manifest_version: 2,
++  name: 'Example',
++  version: '1.2.3',
++  browser_specific_settings: { gecko: { id: 'example@test.dev' } },
++};
++
++function fetchServing(routes) {
++  return jest.fn(async (url) => {
++    const handler = routes[url.toString()];
++    if (!handler) throw new Error(`unexpected fetch ${url}`);
++    return handler();
++  });
++}
++
++function file(buffer, headers = {}) {
++  return () => new Response(buffer, { status: 200, headers });
++}
++
++function redirect(location) {
++  return () => new Response(null, { status: 302, headers: { location } });
++}
++
++function options(overrides = {}) {
++  return {
++    allowlist: null,
++    validateUrl: jest.fn(async () => null),
++    ...overrides,
++  };
++}
++
++beforeEach(() => {
++  root = fs.mkdtempSync(path.join(os.tmpdir(), 'camofox-ext-'));
++  dir = path.join(root, 'addons', 'profiles', 'user');
++});
++
++afterEach(() => {
++  fs.rmSync(root, { recursive: true, force: true });
++});
++
++describe('profileAddonsDir', () => {
++  test.each(['default', 'a.s.x', 'with space'])('lines up with the profile directory of userId %j', (userId) => {
++    const profileDir = profileDirForProfileKey('/profiles', defaultProfileKeyForUserId(userId));
++    expect(profileAddonsDir('/addons', '/profiles', userId)).toBe(path.join('/addons', 'profiles', path.basename(profileDir)));
++  });
++
++  test('keeps a namespaced userId as the readable profile basename', () => {
++    expect(profileAddonsDir('/addons', '/profiles', 'grant.session.default')).toBe('/addons/profiles/grant.session.default');
++  });
++});
++
++describe('installExtension', () => {
++  test('installs under the gecko id and lists it', async () => {
++    const url = 'https://addons.example/ext.xpi';
++    const result = await installExtension(dir, url, options({ fetchImpl: fetchServing({ [url]: file(xpi(MANIFEST, { 'js/a.js': 'x' })) }) }));
++
++    expect(result).toEqual({ id: 'example@test.dev', name: 'Example', version: '1.2.3' });
++    expect(fs.readFileSync(path.join(dir, 'example@test.dev', 'js', 'a.js'), 'utf8')).toBe('x');
++    expect(listExtensions(dir)).toEqual([{ id: 'example@test.dev', name: 'Example', version: '1.2.3' }]);
++    expect(fs.readdirSync(dir)).toEqual(['example@test.dev']);
++  });
++
++  test('accepts the legacy applications.gecko.id key', async () => {
++    const url = 'https://addons.example/legacy.xpi';
++    const manifest = { name: 'Legacy', version: '1', applications: { gecko: { id: '{12345678-1234-1234-1234-123456789abc}' } } };
++    const result = await installExtension(dir, url, options({ fetchImpl: fetchServing({ [url]: file(xpi(manifest)) }) }));
++    expect(result.id).toBe('{12345678-1234-1234-1234-123456789abc}');
++  });
++
++  test('replaces an installed version in place', async () => {
++    const url = 'https://addons.example/ext.xpi';
++    await installExtension(dir, url, options({ fetchImpl: fetchServing({ [url]: file(xpi(MANIFEST, { 'old.js': 'old' })) }) }));
++    await installExtension(dir, url, options({ fetchImpl: fetchServing({ [url]: file(xpi({ ...MANIFEST, version: '2.0.0' })) }) }));
++
++    expect(listExtensions(dir)).toEqual([{ id: 'example@test.dev', name: 'Example', version: '2.0.0' }]);
++    expect(fs.existsSync(path.join(dir, 'example@test.dev', 'old.js'))).toBe(false);
++    expect(fs.readdirSync(dir)).toEqual(['example@test.dev']);
++  });
++
++  test('rejects an extension without a gecko id and leaves nothing behind', async () => {
++    const url = 'https://addons.example/noid.xpi';
++    const { browser_specific_settings: _unused, ...manifest } = MANIFEST;
++    await expect(installExtension(dir, url, options({ fetchImpl: fetchServing({ [url]: file(xpi(manifest)) }) }))).rejects.toThrow(
++      /browser_specific_settings.gecko.id/,
++    );
++    expect(fs.readdirSync(dir)).toEqual([]);
++  });
++
++  test.each(['../escape@x', '.hidden@x', 'no-at-sign'])('rejects the unsafe gecko id %j', async (id) => {
++    const url = 'https://addons.example/bad.xpi';
++    const manifest = { ...MANIFEST, browser_specific_settings: { gecko: { id } } };
++    await expect(installExtension(dir, url, options({ fetchImpl: fetchServing({ [url]: file(xpi(manifest)) }) }))).rejects.toThrow(
++      /Invalid extension id/,
++    );
++  });
++
++  test('rejects a file that is not a zip archive', async () => {
++    const url = 'https://addons.example/junk.xpi';
++    await expect(
++      installExtension(dir, url, options({ fetchImpl: fetchServing({ [url]: file(Buffer.from('not a zip')) }) })),
++    ).rejects.toMatchObject({ statusCode: 400 });
++  });
++
++  test('refuses non-https URLs without fetching', async () => {
++    const fetchImpl = jest.fn();
++    await expect(installExtension(dir, 'http://addons.example/ext.xpi', options({ fetchImpl }))).rejects.toMatchObject({ statusCode: 400 });
++    expect(fetchImpl).not.toHaveBeenCalled();
++  });
++
++  test('refuses a host outside the allowlist without fetching', async () => {
++    const fetchImpl = jest.fn();
++    await expect(
++      installExtension(dir, 'https://evil.example/ext.xpi', options({ allowlist: ['addons.mozilla.org'], fetchImpl })),
++    ).rejects.toMatchObject({ statusCode: 403 });
++    expect(fetchImpl).not.toHaveBeenCalled();
++  });
++
++  test('applies the allowlist to every redirect hop', async () => {
++    const start = 'https://addons.mozilla.org/firefox/downloads/latest/x/latest.xpi';
++    const fetchImpl = fetchServing({ [start]: redirect('https://evil.example/x.xpi') });
++    await expect(installExtension(dir, start, options({ allowlist: ['addons.mozilla.org'], fetchImpl }))).rejects.toMatchObject({
++      statusCode: 403,
++    });
++    expect(fetchImpl).toHaveBeenCalledTimes(1);
++  });
++
++  test('follows an allowed redirect', async () => {
++    const start = 'https://addons.mozilla.org/firefox/downloads/latest/x/latest.xpi';
++    const final = 'https://addons.mozilla.org/firefox/downloads/file/1/x-1.2.3.xpi';
++    const fetchImpl = fetchServing({ [start]: redirect('/firefox/downloads/file/1/x-1.2.3.xpi'), [final]: file(xpi(MANIFEST)) });
++    const result = await installExtension(dir, start, options({ allowlist: ['addons.mozilla.org'], fetchImpl }));
++    expect(result.id).toBe('example@test.dev');
++  });
++
++  test('refuses a URL the network policy blocks', async () => {
++    const fetchImpl = jest.fn();
++    const validateUrl = jest.fn(async () => 'Blocked private network target: 10.0.0.1');
++    await expect(installExtension(dir, 'https://10.0.0.1/x.xpi', options({ validateUrl, fetchImpl }))).rejects.toThrow(/Blocked private network/);
++    expect(fetchImpl).not.toHaveBeenCalled();
++  });
++
++  test('refuses a download that declares an oversized body', async () => {
++    const url = 'https://addons.example/huge.xpi';
++    const fetchImpl = fetchServing({ [url]: file(Buffer.from('x'), { 'content-length': String(1024 * 1024 * 1024) }) });
++    await expect(installExtension(dir, url, options({ fetchImpl }))).rejects.toMatchObject({ statusCode: 413 });
++  });
++});
++
++describe('extractXpi', () => {
++  test('refuses an entry that climbs out of the destination', () => {
++    const zip = new AdmZip();
++    zip.addFile('aa/evil.txt', Buffer.from('x'));
++    const buffer = Buffer.from(zip.toBuffer().toString('latin1').split('aa/evil.txt').join('../evil.txt'), 'latin1');
++    const dest = path.join(root, 'dest');
++
++    expect(() => extractXpi(buffer, dest)).toThrow(ExtensionError);
++    expect(fs.existsSync(path.join(root, 'evil.txt'))).toBe(false);
++  });
++});
++
++describe('removeExtension', () => {
++  test('removes an installed extension', async () => {
++    const url = 'https://addons.example/ext.xpi';
++    await installExtension(dir, url, options({ fetchImpl: fetchServing({ [url]: file(xpi(MANIFEST)) }) }));
++    removeExtension(dir, 'example@test.dev');
++    expect(listExtensions(dir)).toEqual([]);
++  });
++
++  test('reports a missing extension as 404', () => {
++    expect(() => removeExtension(dir, 'missing@test.dev')).toThrow(expect.objectContaining({ statusCode: 404 }));
++  });
++
++  test('rejects an id that could name another path', () => {
++    expect(() => removeExtension(dir, '../../profiles')).toThrow(expect.objectContaining({ statusCode: 400 }));
++  });
++});
++
++test('lists nothing for a profile without extensions', () => {
++  expect(listExtensions(path.join(root, 'nowhere'))).toEqual([]);
++});
