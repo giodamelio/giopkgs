@@ -8,13 +8,13 @@
 }:
 php83.buildComposerProject2 (finalAttrs: {
   pname = "solidtime";
-  version = "0.23.0";
+  version = "0.24.0";
 
   src = fetchFromGitHub {
     owner = "solidtime-io";
     repo = "solidtime";
     tag = "v${finalAttrs.version}";
-    hash = "sha256-/LqziLBj/JpzDWPGgJop5O/eneH7z0C0vavM1ji5ufE=";
+    hash = "sha256-fotcpMCOcdRupYbCuPiNH4lcNSTB0uNxDD+m19S6BOw=";
   };
 
   php = php83.buildEnv {
@@ -37,12 +37,12 @@ php83.buildComposerProject2 (finalAttrs: {
       ]);
   };
 
-  vendorHash = "sha256-uEMQHTW88HUbkg+c7+QHQ5/GbA1LhS6hP2pCSrylg28=";
+  vendorHash = "sha256-u7LEHTQYbL/A3VdbERj22aFDIPqme1Y+DkfZ6k5Rv6w=";
   composerNoPlugins = false;
 
   npmDeps = fetchNpmDeps {
     inherit (finalAttrs) src;
-    hash = "sha256-hBqYBC8vKbAj6WMq6sHTUpDwYxXnMkhjX5bLRYDAWlk=";
+    hash = "sha256-tinL4Th9q+QBcdZD77FT0lJtnPtpLCfbMRAVhohA4sA=";
   };
 
   nativeBuildInputs = [
