@@ -1,0 +1,289 @@
+diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-browser.base/src/services/context-pool.ts camofox-browser/src/services/context-pool.ts
+--- a/src/services/context-pool.ts	2026-12-11 13:23:57.632474340 -0800
++++ b/src/services/context-pool.ts	2026-12-11 13:27:57.608886303 -0800
+@@ -17,6 +17,7 @@
+ import { loadConfig } from '../utils/config';
+ import { assertBrowserPlatformSupported, getHostArchitecture, getHostOS } from '../utils/platform-support';
+ import { resolveProfileDirForProfileKey } from '../utils/profile-path';
++import { waitForProfileProcessesExit } from '../utils/profile-process';
+ import { readVersionedSidecar, writeVersionedSidecar } from '../utils/sidecar-version';
+ import { log } from '../middleware/logging';
+ import { resolveAddons } from './addons';
+@@ -441,6 +442,29 @@
+ 		}
+ 	}
+ 
++	// Playwright emits a persistent context's 'close' before Firefox exits.
++	// Pulling the display out from under it then makes Firefox exit with a
++	// channel error before it flushes storage, losing recent localStorage.
++	private async cleanupVirtualDisplayAfterExit(entry: PoolEntry): Promise<void> {
++		if (!entry.virtualDisplay) return;
++		try {
++			const exited = await waitForProfileProcessesExit(entry.profileDir);
++			if (!exited) {
++				log('warn', 'browser still running after context close; killing its virtual display anyway', {
++					userId: entry.userId,
++					profileDir: entry.profileDir,
++				});
++			}
++		} catch (err) {
++			log('warn', 'could not watch for browser exit; killing its virtual display now', {
++				userId: entry.userId,
++				profileDir: entry.profileDir,
++				error: err instanceof Error ? err.message : String(err),
++			});
++		}
++		this.cleanupVirtualDisplay(entry);
++	}
++
+ 	private async launchPersistentContext(
+ 		userId: string,
+ 		profileKey: string,
+@@ -795,7 +819,11 @@
+ 				newEntry.launching = undefined;
+ 				newEntry.lastAccess = Date.now();
+ 				context.on('close', () => {
+-					this.cleanupVirtualDisplay(newEntry);
++					// closeContext() kills the display itself once context.close()
++					// resolves, which is after the browser process has exited.
++					if (!newEntry.closing) {
++						void this.cleanupVirtualDisplayAfterExit(newEntry);
++					}
+ 					log('info', 'persistent context closed', { userId: normalized, profileKey, profileDir });
+ 					if (this.pool.get(profileKey) === newEntry) {
+ 						this.pool.delete(profileKey);
+diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-browser.base/src/utils/profile-process.ts camofox-browser/src/utils/profile-process.ts
+--- a/src/utils/profile-process.ts	1969-12-31 16:00:00.000000000 -0800
++++ b/src/utils/profile-process.ts	2026-12-11 13:27:47.005141992 -0800
+@@ -0,0 +1,44 @@
++import fs from 'node:fs';
++import path from 'node:path';
++
++export interface WaitForProfileExitOptions {
++	timeoutMs?: number;
++	pollMs?: number;
++	procDir?: string;
++}
++
++// Playwright launches Firefox with `-profile <dir>`, so the process still
++// holding a profile can be found from its command line alone.
++export function findProfileProcesses(profileDir: string, procDir = '/proc'): number[] {
++	const pids: number[] = [];
++	for (const name of fs.readdirSync(procDir)) {
++		if (!/^\d+$/.test(name)) continue;
++		let cmdline: string;
++		try {
++			cmdline = fs.readFileSync(path.join(procDir, name, 'cmdline'), 'utf8');
++		} catch {
++			// The process exited between readdir and read, or belongs to another user.
++			continue;
++		}
++		const args = cmdline.split('\0');
++		const flag = args.indexOf('-profile');
++		if (flag !== -1 && args[flag + 1] === profileDir) pids.push(Number(name));
++	}
++	return pids;
++}
++
++/**
++ * Resolves true once no process holds `profileDir`, or false when the timeout
++ * elapses first.
++ */
++export async function waitForProfileProcessesExit(
++	profileDir: string,
++	{ timeoutMs = 10_000, pollMs = 100, procDir = '/proc' }: WaitForProfileExitOptions = {},
++): Promise<boolean> {
++	const deadline = Date.now() + timeoutMs;
++	for (;;) {
++		if (findProfileProcesses(profileDir, procDir).length === 0) return true;
++		if (Date.now() >= deadline) return false;
++		await new Promise((resolve) => setTimeout(resolve, pollMs));
++	}
++}
+diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-browser.base/tests/unit/context-pool-display-close.test.js camofox-browser/tests/unit/context-pool-display-close.test.js
+--- a/tests/unit/context-pool-display-close.test.js	1969-12-31 16:00:00.000000000 -0800
++++ b/tests/unit/context-pool-display-close.test.js	2026-12-11 13:28:35.283303384 -0800
+@@ -0,0 +1,130 @@
++jest.mock('camoufox-js/dist/pkgman.js', () => ({
++  installedVerStr: jest.fn(() => '1.0.0'),
++}));
++
++const mockContexts = [];
++
++function mockDeferred() {
++  let resolve;
++  const promise = new Promise((r) => { resolve = r; });
++  return { promise, resolve };
++}
++
++jest.mock('playwright-core', () => ({
++  firefox: {
++    launchPersistentContext: jest.fn(async () => {
++      const handlers = {};
++      const closed = mockDeferred();
++      const context = {
++        pages: jest.fn(() => []),
++        newPage: jest.fn(async () => ({})),
++        on: jest.fn((event, handler) => { handlers[event] = handler; }),
++        emit: (event) => handlers[event]?.(),
++        closed,
++        // Playwright emits 'close' when Juggler acknowledges Browser.close and
++        // only resolves close() once the Firefox process has exited.
++        close: jest.fn(() => {
++          setImmediate(() => context.emit('close'));
++          return closed.promise;
++        }),
++      };
++      mockContexts.push(context);
++      return context;
++    }),
++  },
++}));
++
++jest.mock('../../dist/src/middleware/logging', () => ({
++  log: jest.fn(),
++}));
++
++jest.mock('../../dist/src/utils/config', () => ({
++  loadConfig: jest.fn(() => ({
++    maxSessions: 4,
++    downloadsDir: '/tmp/camofox-test/downloads',
++    profilesDir: '/tmp/camofox-test/profiles',
++    headless: true,
++    proxy: { host: '', port: '', username: '', password: '' },
++    fingerprintDefaults: {},
++  })),
++}));
++
++jest.mock('camoufox-js', () => ({
++  launchOptions: jest.fn(async (opts) => opts),
++}));
++
++jest.mock('camoufox-js/dist/fingerprints.js', () => ({
++  generateFingerprint: jest.fn(() => ({ mocked: true })),
++}));
++
++jest.mock('../../dist/src/services/addons', () => ({ resolveAddons: jest.fn(async () => ({})) }));
++
++jest.mock('../../dist/src/utils/sidecar-version', () => ({
++  readVersionedSidecar: jest.fn(() => null),
++  writeVersionedSidecar: jest.fn(),
++}));
++
++const mockWaitForExit = jest.fn();
++jest.mock('../../dist/src/utils/profile-process', () => ({
++  waitForProfileProcessesExit: (...args) => mockWaitForExit(...args),
++}));
++
++const flush = () => new Promise((resolve) => setImmediate(resolve));
++
++async function launchWithDisplay(userId) {
++  const { ContextPool } = require('../../dist/src/services/context-pool');
++  const pool = new ContextPool();
++  await pool.ensureContext(userId, userId);
++  const entry = pool.getEntry(userId);
++  const kill = jest.fn();
++  entry.virtualDisplay = { get: () => ':99', kill };
++  return { pool, entry, kill, context: mockContexts[mockContexts.length - 1] };
++}
++
++beforeEach(() => {
++  jest.clearAllMocks();
++  mockContexts.length = 0;
++});
++
++test('closeContext keeps the display until context.close() resolves', async () => {
++  const { pool, kill, context } = await launchWithDisplay('close-explicit');
++
++  const closing = pool.closeContext('close-explicit');
++  await flush();
++  await flush();
++
++  expect(context.close).toHaveBeenCalled();
++  expect(kill).not.toHaveBeenCalled();
++  expect(mockWaitForExit).not.toHaveBeenCalled();
++
++  context.closed.resolve();
++  await closing;
++  expect(kill).toHaveBeenCalledTimes(1);
++});
++
++test('an unexpected close waits for the browser process before killing the display', async () => {
++  const { pool, entry, kill, context } = await launchWithDisplay('close-unexpected');
++  const exited = mockDeferred();
++  mockWaitForExit.mockReturnValueOnce(exited.promise);
++
++  context.emit('close');
++  await flush();
++
++  expect(mockWaitForExit).toHaveBeenCalledWith(entry.profileDir);
++  expect(pool.getEntry('close-unexpected')).toBeUndefined();
++  expect(kill).not.toHaveBeenCalled();
++
++  exited.resolve(true);
++  await flush();
++  expect(kill).toHaveBeenCalledTimes(1);
++});
++
++test('an unexpected close still kills the display when the browser outlives the timeout', async () => {
++  const { kill, context } = await launchWithDisplay('close-timeout');
++  mockWaitForExit.mockResolvedValueOnce(false);
++
++  context.emit('close');
++  await flush();
++
++  expect(kill).toHaveBeenCalledTimes(1);
++});
+diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-browser.base/tests/unit/profile-process.test.js camofox-browser/tests/unit/profile-process.test.js
+--- a/tests/unit/profile-process.test.js	1969-12-31 16:00:00.000000000 -0800
++++ b/tests/unit/profile-process.test.js	2026-12-11 13:28:22.966275510 -0800
+@@ -0,0 +1,49 @@
++const fs = require('node:fs');
++const os = require('node:os');
++const path = require('node:path');
++
++const { findProfileProcesses, waitForProfileProcessesExit } = require('../../dist/src/utils/profile-process');
++
++let procDir;
++
++function addProcess(pid, args) {
++  fs.mkdirSync(path.join(procDir, String(pid)));
++  fs.writeFileSync(path.join(procDir, String(pid), 'cmdline'), args.join('\0') + '\0');
++}
++
++beforeEach(() => {
++  procDir = fs.mkdtempSync(path.join(os.tmpdir(), 'camofox-proc-'));
++  fs.writeFileSync(path.join(procDir, 'uptime'), '1 1');
++});
++
++afterEach(() => {
++  fs.rmSync(procDir, { recursive: true, force: true });
++});
++
++test('matches only the process whose -profile argument is the profile dir', () => {
++  addProcess(10, ['/bin/camoufox-bin', '-no-remote', '-profile', '/profiles/a']);
++  addProcess(11, ['/bin/camoufox-bin', '-profile', '/profiles/a-b']);
++  addProcess(12, ['/bin/camoufox-bin', '-contentproc', '/profiles/a']);
++  fs.mkdirSync(path.join(procDir, '13'));
++
++  expect(findProfileProcesses('/profiles/a', procDir)).toEqual([10]);
++});
++
++test('resolves true once the profile process is gone', async () => {
++  addProcess(20, ['camoufox-bin', '-profile', '/profiles/a']);
++  setTimeout(() => fs.rmSync(path.join(procDir, '20'), { recursive: true }), 30);
++
++  await expect(waitForProfileProcessesExit('/profiles/a', { procDir, pollMs: 5, timeoutMs: 2000 })).resolves.toBe(true);
++});
++
++test('resolves false when the process outlives the timeout', async () => {
++  addProcess(30, ['camoufox-bin', '-profile', '/profiles/a']);
++
++  await expect(waitForProfileProcessesExit('/profiles/a', { procDir, pollMs: 5, timeoutMs: 30 })).resolves.toBe(false);
++});
++
++test('fails loudly when the proc dir is unreadable', async () => {
++  await expect(
++    waitForProfileProcessesExit('/profiles/a', { procDir: path.join(procDir, 'missing') }),
++  ).rejects.toThrow(/ENOENT/);
++});

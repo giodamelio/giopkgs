@@ -53,6 +53,9 @@ in
       ./webrtc.patch
       # CAMOFOX_PROFILE_UPGRADE, so a Camoufox bump keeps existing profiles.
       ./profile-upgrade.patch
+      # Keeps the virtual display alive until Firefox has exited, so a close
+      # does not lose storage written just before it.
+      ./close-race.patch
     ];
 
     # The postinstall downloads Camoufox; swagger-ui-dist's pulls in Scarf
