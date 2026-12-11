@@ -56,6 +56,8 @@ in
       # Keeps the virtual display alive until Firefox has exited, so a close
       # does not lose storage written just before it.
       ./close-race.patch
+      # CAMOFOX_FIREFOX_PREFS, a JSON object of Firefox prefs for every launch.
+      ./firefox-prefs.patch
     ];
 
     # The postinstall downloads Camoufox; swagger-ui-dist's pulls in Scarf

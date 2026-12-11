@@ -1,0 +1,247 @@
+diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-browser.base/README.md camofox-browser/README.md
+--- a/README.md	2026-12-11 13:23:54.276061349 -0800
++++ b/README.md	2026-12-11 13:31:42.583494887 -0800
+@@ -911,6 +911,7 @@
+ | `CAMOFOX_EVAL_EXTENDED_RATE_LIMIT_WINDOW_MS` | `60000` | Rate limit window duration in ms |
+ | `CAMOFOX_COOKIES_DIR` | `~/.camofox/cookies` | Directory used by the OpenClaw plugin cookie tool |
+ | `CAMOFOX_PROFILES_DIR` | `~/.camofox/profiles` | Profile storage directory (persistent per-user Firefox profiles) |
++| `CAMOFOX_FIREFOX_PREFS` | (empty) | JSON object of Firefox pref name to string, integer or boolean, applied to every browser launch and taking precedence over Camoufox's own defaults. Invalid JSON or value types stop startup. Example: `{"extensions.webextensions.keepStorageOnUninstall": true, "extensions.webextensions.keepUuidOnUninstall": true}` keeps extension storage across sessions. |
+ | `CAMOFOX_DOWNLOADS_DIR` | `~/.camofox/downloads` | Download artifact directory |
+ | `CAMOFOX_DOWNLOAD_TTL_MS` | `86400000` | Download metadata retention TTL |
+ | `CAMOFOX_MAX_DOWNLOAD_SIZE_MB` | `100` | Max single download size |
+diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-browser.base/src/services/context-pool.ts camofox-browser/src/services/context-pool.ts
+--- a/src/services/context-pool.ts	2026-12-11 13:27:57.608886303 -0800
++++ b/src/services/context-pool.ts	2026-12-11 13:31:17.993081480 -0800
+@@ -645,6 +645,8 @@
+ 					? { block_webrtc: CONFIG.fingerprintDefaults.blockWebrtc }
+ 					: {}),
+ 				enable_cache: true,
++				// A copy, because camoufox-js adds its own prefs to the object it is given.
++				firefox_user_prefs: { ...CONFIG.firefoxPrefs },
+ 				proxy: proxy ?? undefined,
+ 				geoip: !!proxy,
+ 				fingerprint,
+diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-browser.base/src/utils/config.ts camofox-browser/src/utils/config.ts
+--- a/src/utils/config.ts	2026-12-11 13:23:57.632776163 -0800
++++ b/src/utils/config.ts	2026-12-11 13:31:16.015128689 -0800
+@@ -87,6 +87,7 @@
+   CAMOFOX_OS?: string;
+   CAMOFOX_ALLOW_WEBGL?: string;
+   CAMOFOX_BLOCK_WEBRTC?: string;
++  CAMOFOX_FIREFOX_PREFS?: string;
+   CAMOFOX_SCREEN_WIDTH?: string;
+   CAMOFOX_SCREEN_HEIGHT?: string;
+   CAMOFOX_HUMANIZE?: string;
+@@ -107,6 +108,7 @@
+   cookiesDir: string;
+   profilesDir: string;
+   profileUpgrade: boolean;
++  firefoxPrefs: Record<string, FirefoxPrefValue>;
+   downloadsDir: string;
+   addonsDir: string;
+   downloadTtlMs: number;
+@@ -209,6 +211,7 @@
+   CAMOFOX_OS?: string;
+   CAMOFOX_ALLOW_WEBGL?: string;
+   CAMOFOX_BLOCK_WEBRTC?: string;
++  CAMOFOX_FIREFOX_PREFS?: string;
+   CAMOFOX_SCREEN_WIDTH?: string;
+   CAMOFOX_SCREEN_HEIGHT?: string;
+   CAMOFOX_HUMANIZE?: string;
+@@ -288,6 +291,38 @@
+   throw new Error(`CAMOFOX_AUTH_MODE must be one of: auto, required, disabled (got: ${JSON.stringify(raw)})`);
+ }
+ 
++export type FirefoxPrefValue = string | number | boolean;
++
++// Firefox stores integer prefs as 32-bit signed ints and has no float prefs.
++function isFirefoxPrefValue(value: unknown): value is FirefoxPrefValue {
++  if (typeof value === 'string' || typeof value === 'boolean') return true;
++  return Number.isInteger(value) && (value as number) >= -2147483648 && (value as number) <= 2147483647;
++}
++
++function parseFirefoxPrefs(raw: string | undefined): Record<string, FirefoxPrefValue> {
++  if (raw === undefined || raw.trim() === '') return {};
++  let parsed: unknown;
++  try {
++    parsed = JSON.parse(raw);
++  } catch (err) {
++    throw new Error(`CAMOFOX_FIREFOX_PREFS is not valid JSON: ${err instanceof Error ? err.message : String(err)}`);
++  }
++  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
++    throw new Error('CAMOFOX_FIREFOX_PREFS must be a JSON object of pref name to string, integer or boolean');
++  }
++  for (const [name, value] of Object.entries(parsed)) {
++    if (name.trim() === '') {
++      throw new Error('CAMOFOX_FIREFOX_PREFS contains an empty pref name');
++    }
++    if (!isFirefoxPrefValue(value)) {
++      throw new Error(
++        `CAMOFOX_FIREFOX_PREFS["${name}"] must be a string, 32-bit integer or boolean (got: ${JSON.stringify(value)})`,
++      );
++    }
++  }
++  return parsed as Record<string, FirefoxPrefValue>;
++}
++
+ export function isLoopbackHost(host: string): boolean {
+   const normalized = host.trim().toLowerCase();
+   if (normalized === 'localhost' || normalized === '::1' || normalized === '[::1]') return true;
+@@ -357,6 +392,7 @@
+ 
+   const addonsDir = env.CAMOFOX_ADDONS_DIR || join(os.homedir(), '.camofox', 'addons');
+   const profileUpgrade = parseOptionalBoolean(env.CAMOFOX_PROFILE_UPGRADE) ?? false;
++  const firefoxPrefs = parseFirefoxPrefs(env.CAMOFOX_FIREFOX_PREFS);
+ 
+   // Ensure required directories exist (safe/recursive).
+   mkdirSync(cookiesDir, { recursive: true });
+@@ -435,6 +471,7 @@
+     cookiesDir,
+     profilesDir,
+     profileUpgrade,
++    firefoxPrefs,
+     downloadsDir,
+     addonsDir,
+     downloadTtlMs,
+@@ -542,6 +579,7 @@
+       CAMOFOX_OS: env.CAMOFOX_OS,
+       CAMOFOX_ALLOW_WEBGL: env.CAMOFOX_ALLOW_WEBGL,
+       CAMOFOX_BLOCK_WEBRTC: env.CAMOFOX_BLOCK_WEBRTC,
++      CAMOFOX_FIREFOX_PREFS: env.CAMOFOX_FIREFOX_PREFS,
+       CAMOFOX_SCREEN_WIDTH: env.CAMOFOX_SCREEN_WIDTH,
+       CAMOFOX_SCREEN_HEIGHT: env.CAMOFOX_SCREEN_HEIGHT,
+       CAMOFOX_HUMANIZE: env.CAMOFOX_HUMANIZE,
+diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-browser.base/tests/unit/context-pool-firefox-prefs.test.js camofox-browser/tests/unit/context-pool-firefox-prefs.test.js
+--- a/tests/unit/context-pool-firefox-prefs.test.js	1969-12-31 16:00:00.000000000 -0800
++++ b/tests/unit/context-pool-firefox-prefs.test.js	2026-12-11 13:31:39.284573549 -0800
+@@ -0,0 +1,71 @@
++jest.mock('camoufox-js/dist/pkgman.js', () => ({
++  installedVerStr: jest.fn(() => '1.0.0'),
++}));
++
++jest.mock('playwright-core', () => ({
++  firefox: {
++    launchPersistentContext: jest.fn(async () => ({
++      pages: jest.fn(() => []),
++      newPage: jest.fn(async () => ({})),
++      close: jest.fn(async () => {}),
++      on: jest.fn(),
++    })),
++  },
++}));
++
++jest.mock('../../dist/src/middleware/logging', () => ({
++  log: jest.fn(),
++}));
++
++const mockFirefoxPrefs = {
++  'extensions.webextensions.keepStorageOnUninstall': true,
++  'browser.startup.page': 3,
++};
++
++jest.mock('../../dist/src/utils/config', () => ({
++  loadConfig: jest.fn(() => ({
++    maxSessions: 4,
++    downloadsDir: '/tmp/camofox-test/downloads',
++    profilesDir: '/tmp/camofox-test/profiles',
++    headless: true,
++    proxy: { host: '', port: '', username: '', password: '' },
++    fingerprintDefaults: {},
++    firefoxPrefs: mockFirefoxPrefs,
++  })),
++}));
++
++const mockLaunchOptions = jest.fn(async (opts) => {
++  // camoufox-js adds its own prefs to the object it is handed.
++  opts.firefox_user_prefs['camoufox.added'] = true;
++  return opts;
++});
++
++jest.mock('camoufox-js', () => ({
++  launchOptions: (...args) => mockLaunchOptions(...args),
++}));
++
++jest.mock('camoufox-js/dist/fingerprints.js', () => ({
++  generateFingerprint: jest.fn(() => ({ mocked: true })),
++}));
++
++jest.mock('../../dist/src/services/addons', () => ({ resolveAddons: jest.fn(async () => ({})) }));
++
++jest.mock('../../dist/src/utils/sidecar-version', () => ({
++  readVersionedSidecar: jest.fn(() => null),
++  writeVersionedSidecar: jest.fn(),
++}));
++
++test('passes CAMOFOX_FIREFOX_PREFS to every launch without sharing the object', async () => {
++  const { ContextPool } = require('../../dist/src/services/context-pool');
++  const pool = new ContextPool();
++
++  await pool.ensureContext('prefs-a', 'prefs-a');
++  await pool.ensureContext('prefs-b', 'prefs-b');
++
++  expect(mockLaunchOptions).toHaveBeenCalledTimes(2);
++  for (const [opts] of mockLaunchOptions.mock.calls) {
++    expect(opts.firefox_user_prefs).toMatchObject(mockFirefoxPrefs);
++  }
++  expect(mockLaunchOptions.mock.calls[0][0].firefox_user_prefs).not.toBe(mockLaunchOptions.mock.calls[1][0].firefox_user_prefs);
++  expect(mockFirefoxPrefs).not.toHaveProperty('camoufox.added');
++});
+diff -ruN '--exclude=node_modules' '--exclude=dist' camofox-browser.base/tests/unit/firefox-prefs-config.test.js camofox-browser/tests/unit/firefox-prefs-config.test.js
+--- a/tests/unit/firefox-prefs-config.test.js	1969-12-31 16:00:00.000000000 -0800
++++ b/tests/unit/firefox-prefs-config.test.js	2026-12-11 13:31:31.033770329 -0800
+@@ -0,0 +1,55 @@
++jest.mock('node:os', () => ({
++  homedir: () => '/mock-home',
++}));
++
++jest.mock('node:fs', () => ({
++  mkdirSync: jest.fn(),
++}));
++
++describe('CAMOFOX_FIREFOX_PREFS', () => {
++  beforeEach(() => {
++    jest.resetModules();
++  });
++
++  function load(value) {
++    const { loadConfig } = require('../../dist/src/utils/config');
++    return loadConfig(value === undefined ? {} : { CAMOFOX_FIREFOX_PREFS: value });
++  }
++
++  test('defaults to no prefs', () => {
++    expect(load().firefoxPrefs).toEqual({});
++    expect(load('  ').firefoxPrefs).toEqual({});
++  });
++
++  test('accepts string, integer and boolean prefs', () => {
++    const prefs = {
++      'extensions.webextensions.keepStorageOnUninstall': true,
++      'extensions.webextensions.keepUuidOnUninstall': true,
++      'browser.startup.page': 3,
++      'intl.accept_languages': 'en-US, en',
++    };
++    expect(load(JSON.stringify(prefs)).firefoxPrefs).toEqual(prefs);
++  });
++
++  test('rejects invalid JSON', () => {
++    expect(() => load('{not json')).toThrow(/CAMOFOX_FIREFOX_PREFS is not valid JSON/);
++  });
++
++  test.each(['[]', 'null', '"x"', '1'])('rejects non-object JSON %s', (raw) => {
++    expect(() => load(raw)).toThrow(/CAMOFOX_FIREFOX_PREFS must be a JSON object/);
++  });
++
++  test.each([
++    ['a float', 1.5],
++    ['an out-of-range integer', 2 ** 31],
++    ['null', null],
++    ['an object', { nested: true }],
++    ['an array', [1]],
++  ])('rejects %s value', (_label, value) => {
++    expect(() => load(JSON.stringify({ 'some.pref': value }))).toThrow(/CAMOFOX_FIREFOX_PREFS\["some.pref"\]/);
++  });
++
++  test('rejects an empty pref name', () => {
++    expect(() => load('{"": true}')).toThrow(/empty pref name/);
++  });
++});
