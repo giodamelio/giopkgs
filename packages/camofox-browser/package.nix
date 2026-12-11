@@ -59,7 +59,8 @@ in
       # CAMOFOX_FIREFOX_PREFS, a JSON object of Firefox prefs for every launch.
       ./firefox-prefs.patch
       # Extensions for a single userId under CAMOFOX_ADDONS_DIR/profiles, with
-      # /extensions routes to install them from an https .xpi, list and remove.
+      # /extensions routes to install them by name from the operator's
+      # CAMOFOX_EXTENSIONS catalog, list and remove.
       ./profile-extensions.patch
     ];
 
