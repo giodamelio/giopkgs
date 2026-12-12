@@ -18,6 +18,10 @@ buildNpmPackage rec {
 
   npmDepsHash = "sha256-aAkTy1H3QTHo2u8XWgpQCOronqxnAcAOtuigZ2LwHFQ=";
 
+  # A "Since <year> until today" control that scrapes every year from the
+  # chosen one in a single run, so one table and CSV cover the whole span.
+  patches = [./since-year.patch];
+
   nativeBuildInputs = [jdk_headless];
 
   # The source tree has no .git, so stamp the pinned rev instead of shelling out to git.

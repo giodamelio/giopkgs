@@ -1,0 +1,99 @@
+diff -ruN azad.base/src/html/popup.html azad/src/html/popup.html
+--- a/src/html/popup.html	2026-12-11 17:58:00.804085523 -0800
++++ b/src/html/popup.html	2026-12-11 17:58:04.046281594 -0800
+@@ -30,6 +30,11 @@
+     <div id="azad_page_default" class="azad_control_page">
+       <div id="azad_year_missing_message"></div>
+       <div id="azad_year_list"></div>
++      <div id="azad_since">
++        <label for="azad_since_year">Since</label>
++        <select id="azad_since_year"></select>
++        <button id="azad_since_button">until today</button>
++      </div>
+       <div class="azad_separator"></div>
+       <div id="azad_info">
+         <table>
+diff -ruN azad.base/src/js/control.ts azad/src/js/control.ts
+--- a/src/js/control.ts	2026-12-11 17:58:00.804759346 -0800
++++ b/src/js/control.ts	2026-12-11 17:58:20.981859222 -0800
+@@ -175,6 +175,7 @@
+       oldPeriods = newPeriods;
+       showMonthsButtons(months);
+       showYearButtons(years);
++      showSinceControl(years);
+     }
+   }
+ 
+@@ -218,6 +219,10 @@
+       $(selector).on('click', () => postToBackground({ action }, label));
+     }
+ 
++    $('#azad_since_button').on('click', () => {
++      void handleSinceClick();
++    });
++
+     $('#azad_stop').on('click', () => {
+       console.log('stop clicked');
+       handleStopClick();
+@@ -312,6 +317,38 @@
+   );
+ }
+ 
++let sinceYears: number[] = [];
++
++// One scrape over every year from the chosen one to the latest, so a single
++// table (and CSV) covers the whole span.
++function showSinceControl(years: number[]): void {
++  sinceYears = [...years].sort();
++  $('#azad_since').toggle(sinceYears.length > 1);
++  const select = $('#azad_since_year');
++  const previous = select.val();
++  select.empty();
++  for (const year of sinceYears) {
++    select.append(`<option value="${year}">${year}</option>`);
++  }
++  if (previous !== undefined && sinceYears.includes(Number(previous))) {
++    select.val(String(previous));
++  }
++}
++
++async function handleSinceClick(): Promise<void> {
++  const start = Number($('#azad_since_year').val());
++  const years = sinceYears.filter(year => year >= start);
++  if (years.length === 0) {
++    console.warn(`no known years since ${start}`);
++    return;
++  }
++  await startScrape(
++    years,
++    { action: 'scrape_years', years },
++    `sending scrape_years ${years.join(',')} message`,
++  );
++}
++
+ async function handleYearClick(evt: JQuery.TriggeredEvent<HTMLElement, undefined, HTMLElement, HTMLElement>) {
+   const button = evt.target as HTMLButtonElement;
+   const year: number = parseInt(button.value);
+diff -ruN azad.base/src/styles/popup.css azad/src/styles/popup.css
+--- a/src/styles/popup.css	2026-12-11 17:58:00.806662902 -0800
++++ b/src/styles/popup.css	2026-12-11 17:58:06.142229288 -0800
+@@ -61,6 +61,19 @@
+   padding: 2px;
+ }
+ 
++div#azad_since {
++  width: 300px;
++  margin: 2px 0px;
++}
++
++button#azad_since_button {
++  background-color: orange;
++  color: white;
++  margin: 1px;
++  border: 0px;
++  padding: 2px 6px;
++}
++
+ button.azad_disabled {
+   background-color: #FFDD99
+ }
