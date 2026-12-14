@@ -1,14 +1,14 @@
 {
-  "version": "0.6.4",
-  "tag": "v0.6.4",
+  "version": "0.6.5",
+  "tag": "v0.6.5",
   "assets": {
     "x86_64-linux": {
-      "url": "https://github.com/beeper/cli/releases/download/v0.6.4/beeper-cli-0.6.4-linux-x64.tar.gz",
-      "hash": "sha256-etZp/32P0gMujDJO3CeeyxgoL2KOEaBr6rF7enS63oo="
+      "url": "https://github.com/beeper/cli/releases/download/v0.6.5/beeper-cli-0.6.5-linux-x64.tar.gz",
+      "hash": "sha256-PduON2lo7js/zBl6xn4t9omYluSpWWkc8swlwoiBeH4="
     },
     "aarch64-linux": {
-      "url": "https://github.com/beeper/cli/releases/download/v0.6.4/beeper-cli-0.6.4-linux-arm64.tar.gz",
-      "hash": "sha256-xDzv0GDa5i7sExynZP77bkZzOcgatSdZm5bTI2TgMzk="
+      "url": "https://github.com/beeper/cli/releases/download/v0.6.5/beeper-cli-0.6.5-linux-arm64.tar.gz",
+      "hash": "sha256-JeWhabrEpza4/R98waxwEMGFVzzfLVE5cBaT5U/eblw="
     }
   }
 }
