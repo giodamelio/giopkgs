@@ -1,0 +1,22 @@
+{
+  "version": "0.1.36",
+  "tag": "v0.1.36",
+  "assets": {
+    "x86_64-linux": {
+      "url": "https://github.com/followcat/hc-tui/releases/download/v0.1.36/hc-tui-0.1.36-x86_64-unknown-linux-musl.tar.gz",
+      "hash": "sha256-rSd1+PrTKAcAjamRKD3MxZevZyZofl4POYO2asiUkFc="
+    },
+    "aarch64-linux": {
+      "url": "https://github.com/followcat/hc-tui/releases/download/v0.1.36/hc-tui-0.1.36-aarch64-unknown-linux-musl.tar.gz",
+      "hash": "sha256-UdIYfdscNukKPTjeSJwEo8/MU1Bxy0mU6LstkiIFdEw="
+    },
+    "x86_64-darwin": {
+      "url": "https://github.com/followcat/hc-tui/releases/download/v0.1.36/hc-tui-0.1.36-x86_64-apple-darwin.tar.gz",
+      "hash": "sha256-1fkiT9MHm+q006zttDXorVrWBMuaqY+RLh9BPRBTF6g="
+    },
+    "aarch64-darwin": {
+      "url": "https://github.com/followcat/hc-tui/releases/download/v0.1.36/hc-tui-0.1.36-aarch64-apple-darwin.tar.gz",
+      "hash": "sha256-vw4rHabIEOPVkHsChd0q/XVH7Z+JkLc+992dGTKC1sE="
+    }
+  }
+}

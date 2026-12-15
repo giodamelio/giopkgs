@@ -16,10 +16,6 @@ const SYSTEMS = {
   "linux-arm64": "aarch64-linux"
 }
 
-def sri-of [hex: string]: nothing -> string {
-  ^nix hash convert --hash-algo sha256 --to sri $hex | str trim
-}
-
 def main [] {
   let rel = (gh-latest-release $REPO)
   info $"latest release: ($rel.tag)"
