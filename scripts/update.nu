@@ -87,6 +87,10 @@ export def sha1-of [file: path]: nothing -> string {
   ^nix hash file --type sha1 --base16 $file | str trim
 }
 
+export def sri-of [hex: string]: nothing -> string {
+  ^nix hash convert --hash-algo sha256 --to sri $hex | str trim
+}
+
 export def nurl-hash [url: string, rev: string]: nothing -> string {
   let out = (^nurl $url $rev | complete)
   if $out.exit_code != 0 { die $"nurl failed: (tail-of $out.stderr)" }
