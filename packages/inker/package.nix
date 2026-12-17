@@ -89,7 +89,7 @@
     npmDeps = fetchNpmDeps {
       name = "${pname}-frontend-npm-deps";
       src = lockDir ./frontend-package-lock.json;
-      hash = "sha256-3L01nYmztBUSDZ55rr3XWRiESqsA+zezUX0Opf/7onw=";
+      hash = "sha256-tAzjs1Z24z/MlUuvklLaAqu16f/TtE2PSCJxgfqlU5k=";
     };
 
     npmFlags = ["--legacy-peer-deps"];
@@ -124,7 +124,7 @@
     npmDeps = fetchNpmDeps {
       name = "${pname}-backend-npm-deps";
       src = lockDir ./backend-package-lock.json;
-      hash = "sha256-MS2NKAu9VYxPkPcO8xmVYetKZP9sr6osb8/1TTxtjBM=";
+      hash = "sha256-KUiU+bbSBy9YAIYxXsWvoJx6VgksB7hnPW9qmoo/vJo=";
     };
 
     # --ignore-scripts skips the network-dependent postinstalls of prisma,
