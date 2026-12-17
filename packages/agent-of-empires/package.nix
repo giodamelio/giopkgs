@@ -8,13 +8,13 @@
 }:
 rustPlatform.buildRustPackage rec {
   pname = "agent-of-empires";
-  version = "1.25.0";
+  version = "1.29.0";
 
   src = fetchFromGitHub {
     owner = "njbrake";
     repo = "agent-of-empires";
     rev = "v${version}";
-    hash = "sha256-ODc/1F4r1LKYS6VmY5FY6dFwlQ4b0RqbQiQ1EpOd18Q=";
+    hash = "sha256-Z+CzLcC1nHX4ZiYTc4cSGVokHQCOwOrII2Xq3fiJyR8=";
   };
 
   cargoLock.lockFile = ./Cargo.lock;
