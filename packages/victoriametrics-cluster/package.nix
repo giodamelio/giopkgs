@@ -5,13 +5,13 @@
 # nixpkgs bump cannot cause a hash mismatch.
 pkgs.victoriametrics.overrideAttrs (finalAttrs: old: {
   pname = "VictoriaMetrics-cluster";
-  version = "1.156.0-cluster";
+  version = "1.158.0-cluster";
 
   src = pkgs.fetchFromGitHub {
     owner = "VictoriaMetrics";
     repo = "VictoriaMetrics";
     tag = "v${finalAttrs.version}";
-    hash = "sha256-uZYZTScJLvLvuMBYHmPCjqzY39BjbXtr0WWR0bwaxN0=";
+    hash = "sha256-2HNY57X5FEsYScpuZpVxon7UmDtDJXPjjUskc5mNVIg=";
   };
 
   subPackages = [
