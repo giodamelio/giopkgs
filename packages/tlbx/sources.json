@@ -1,14 +1,14 @@
 {
-  "version": "11.0.12-dev",
-  "tag": "v11.0.12-dev",
+  "version": "12.23.2-dev",
+  "tag": "v12.23.2-dev",
   "assets": {
     "x86_64-linux": {
-      "url": "https://github.com/tlbx-ai/tlbx/releases/download/v11.0.12-dev/mt-linux-x64.tar.gz",
-      "hash": "sha256-qr3Gdpu80CGleKTiTZedTaYbm30xr577jq4Ii4AKMKI="
+      "url": "https://github.com/tlbx-ai/tlbx/releases/download/v12.23.2-dev/mt-linux-x64.tar.gz",
+      "hash": "sha256-ZpY52Op6nHCkP61UyRHkoZ96W3XteiDRE5bh0MyImdg="
     },
     "aarch64-linux": {
-      "url": "https://github.com/tlbx-ai/tlbx/releases/download/v11.0.12-dev/mt-linux-arm64.tar.gz",
-      "hash": "sha256-uMvckQw8o6YCknTT35uwyd1coaxzg67JMWsPgjjU/DM="
+      "url": "https://github.com/tlbx-ai/tlbx/releases/download/v12.23.2-dev/mt-linux-arm64.tar.gz",
+      "hash": "sha256-AiSccvX7b4SVmS3eAsr8InLhSQRAezcDUcVEQiUTlxg="
     }
   }
 }
