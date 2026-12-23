@@ -2,13 +2,13 @@
   fetchFromGitHub,
   rustPlatform,
 }: let
-  version = "0.2.2";
+  version = "0.3.3";
 
   src = fetchFromGitHub {
     owner = "chicagobuss";
     repo = "crusteo";
     tag = "v${version}";
-    hash = "sha256-U6xRVPKdOIn0gkPxUdjkj6fgti+ao7SXO9H6+6Im/ck=";
+    hash = "sha256-7LefHJBdoLjlTr+uPOtwb7XmoqDhY7h9rpR8OOmcsvU=";
   };
 in {
   inherit version src;
@@ -18,6 +18,6 @@ in {
   cargoDeps = rustPlatform.fetchCargoVendor {
     inherit src;
     name = "crusteo-${version}";
-    hash = "sha256-xBA+CcH+lO+LZwrorhAm5x23Uc9RBtRnPcY2jopBm6w=";
+    hash = "sha256-bEcFFawKxDK8D28Xd8zfwOwrQH8qAw8xVCLQkQPqNl4=";
   };
 }
