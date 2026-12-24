@@ -5,16 +5,16 @@
 }:
 rustPlatform.buildRustPackage rec {
   pname = "obsidian-mcp";
-  version = "5.1.1";
+  version = "5.2.0";
 
   src = fetchFromGitHub {
     owner = "lstpsche";
     repo = "obsidian-mcp";
     tag = "v${version}";
-    hash = "sha256-0yXJVPbxbY1VfRMfGuT0Nqtpeq6D10eVajEq0Kj+GOA=";
+    hash = "sha256-+d80KB5gl7gb3+voxuNN53kcDoemFUc3ZXCkEZ8Efi4=";
   };
 
-  cargoHash = "sha256-1Z9Bc8NophCXfpUXdpm+FAmuKXvswlaqAL3MJIHD99c=";
+  cargoHash = "sha256-k/cb/YqXe70U3F4vfQmib9DGQ9G8FCkXwDCAPcJBd6A=";
 
   meta = {
     description = "MCP server for Obsidian vaults, with direct filesystem access for AI agents";
