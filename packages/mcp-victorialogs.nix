@@ -5,13 +5,13 @@
 }:
 buildGoModule rec {
   pname = "mcp-victorialogs";
-  version = "1.9.0";
+  version = "1.12.0";
 
   src = fetchFromGitHub {
     owner = "VictoriaMetrics";
     repo = "mcp-victorialogs";
     tag = "v${version}";
-    hash = "sha256-esfd6Eg1j2BCgee1T5tiIdSPWVEBqhI4UGDKRFYyn3s=";
+    hash = "sha256-CltSsLFTeZWKcNsJwQ9w881Om3/tlHF0KoGwVOmakMs=";
   };
 
   vendorHash = null;
