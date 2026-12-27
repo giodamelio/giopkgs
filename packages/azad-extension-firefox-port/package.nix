@@ -7,13 +7,13 @@
 }:
 buildNpmPackage rec {
   pname = "azad-extension-firefox-port";
-  version = "1.16.28-unstable-2026-12-11";
+  version = "1.16.29-unstable-2026-12-26";
 
   src = fetchFromGitHub {
     owner = "philipmulcahy";
     repo = "azad";
-    rev = "3ff49a2a6e4320dff3d10c5d9a394152abc9f1b1";
-    hash = "sha256-WTEsZci6w2QqUcloF9A7qjqm5wn6u2p+ikPI+IlA7So=";
+    rev = "54a577adbf7b2005fd2483a164fb2b3815a520ac";
+    hash = "sha256-uELUonT3z9zfqi6g1cA8KObUiwSRnRX9ttFXdiSziqI=";
   };
 
   npmDepsHash = "sha256-aAkTy1H3QTHo2u8XWgpQCOronqxnAcAOtuigZ2LwHFQ=";
