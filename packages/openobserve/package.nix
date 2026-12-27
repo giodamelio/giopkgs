@@ -18,7 +18,7 @@
   # Enterprise Edition ships only as a prebuilt binary
   enableEnterprise ? false,
 }: let
-  version = "1.1.2";
+  version = "1.3.0";
 
   commonMeta = {
     description = "Cloud-native observability platform built specifically for logs, metrics, traces, analytics & realtime user-monitoring";
@@ -36,7 +36,7 @@ in
 
       src = fetchurl {
         url = "https://downloads.openobserve.ai/releases/o2-enterprise/v${finalAttrs.version}/openobserve-ee-v${finalAttrs.version}-linux-amd64-musl.tar.gz";
-        hash = "sha256-iorrMRPRRpsVKZ0iOUwdJGLQsA3/ZnOcKgBT2beCqgA=";
+        hash = "sha256-LTZYvKM8KVzKxVqYKsQywZsjmweX+dzx0rLXfFF3Ob4=";
       };
 
       # The tarball is a single flat `openobserve` binary.
@@ -88,7 +88,7 @@ in
 
         sourceRoot = "${finalAttrs.src.name}/web";
 
-        npmDepsHash = "sha256-ASI9b7/rXxq2SO6QyxbXLmppiYJtXka7595Y5Y6YygY=";
+        npmDepsHash = "sha256-wpg6OzS3Dd8v8qrsdIoSOWqOurvD2TpsxcKh7zAxE9k=";
 
         # `generated/` is what scripts/fetch-datasource-content.mjs would have
         # written; `.fetch.json` is the marker it checks to skip the clone.
@@ -130,7 +130,7 @@ in
         owner = "openobserve";
         repo = "openobserve";
         tag = "v${version}";
-        hash = "sha256-9GKdLLm/LaOhCyMGs2ocGwr8ib1hf6g1uIGJ7l/pL68=";
+        hash = "sha256-7P6s7VnF38OGRQbuhFX/CNuF+88iEQkKtM2FMUC0q2U=";
       };
 
       patches = [
@@ -147,7 +147,7 @@ in
         cp -r ${web}/share/openobserve-ui web/dist
       '';
 
-      cargoHash = "sha256-unWuuJv3XaDzgpDYt1CuNOGtxNJwQCxDO3UA6TE9/Zo=";
+      cargoHash = "sha256-kWOqMZmgBxu8v8aCDV2d2c9U7uaTLDjzCMrYqnl/ttY=";
 
       nativeBuildInputs = [
         pkg-config
