@@ -7,16 +7,16 @@
 }:
 rustPlatform.buildRustPackage rec {
   pname = "jj-worktree";
-  version = "0.2.4";
+  version = "0.3.0";
 
   src = fetchFromGitHub {
     owner = "kawaz";
     repo = "jj-worktree";
     tag = "v${version}";
-    hash = "sha256-gnezQ9P6syy5FXfLVuUS4ZmjnKojPYz8PFxw8XrRgSo=";
+    hash = "sha256-UKpHugVfVYUsXQ3o/S9qsii39V731d6UCzuPqQ4ww0I=";
   };
 
-  cargoHash = "sha256-rPmCpIZ3bm45ZNdPtpgTxQJQlV7fTlbvyXjORGaO1Ds=";
+  cargoHash = "sha256-fKM0bg8wVLoQwZCHgwE1uuZoDX47DAdxS1hqEyP2htg=";
 
   nativeCheckInputs = [
     git
