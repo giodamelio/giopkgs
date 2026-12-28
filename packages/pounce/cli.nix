@@ -41,7 +41,7 @@ buildNpmPackage {
   npmDeps = fetchNpmDeps {
     name = "pounce-cli-npm-deps";
     src = ./cli-npm;
-    hash = "sha256-xi+wNNLYa9lEPDVr5DNY6h9Upfqvl4DdD08GJaSppT8=";
+    hash = "sha256-cfs+NmCwr+y6nVeEl6o57TdT1KuV774KMY9Q72g0KI4=";
   };
 
   nativeBuildInputs = [bun];
