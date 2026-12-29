@@ -5,13 +5,13 @@
 }:
 buildGoModule rec {
   pname = "tk";
-  version = "0-unstable-2026-10-30";
+  version = "0-unstable-2026-12-17";
 
   src = fetchFromGitHub {
     owner = "h2oai";
     repo = "tk";
-    rev = "301f35452825e92b279b31402a8096cd6a1f5c94";
-    hash = "sha256-BK/EPWLH3NMrO9NmZb2ggTObVgfAcVvhSHzvyCgCDrM=";
+    rev = "19bf75cc45929b3bf05cf7f5a1411e13404a8bb2";
+    hash = "sha256-QHU/947zQkTjaVxhyYc45onZzzDh/ddDykzKidSZhv0=";
   };
 
   vendorHash = "sha256-dUswAHBnOusQsYxI6ImYmGRj1HdaVye+JndfofeYLjs=";
