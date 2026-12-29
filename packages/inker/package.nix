@@ -12,13 +12,13 @@
   chromium,
 }: let
   pname = "inker";
-  version = "0.6.0";
+  version = "v0.8.0";
 
   src = fetchFromGitHub {
     owner = "usetrmnl";
     repo = "inker";
     tag = version;
-    hash = "sha256-neUphh1r+FtQkYvHOmbFc8+cjLL6FtuWdt2zMtzgRd4=";
+    hash = "sha256-H3unRXZo2QL/oIFbXaKMhtf0mzQZFtFfTHjzQHx9mOM=";
   };
 
   # The upstream package-lock.json files are stale (the project's real lockfile
@@ -89,7 +89,7 @@
     npmDeps = fetchNpmDeps {
       name = "${pname}-frontend-npm-deps";
       src = lockDir ./frontend-package-lock.json;
-      hash = "sha256-3L01nYmztBUSDZ55rr3XWRiESqsA+zezUX0Opf/7onw=";
+      hash = "sha256-Z/dMghxVFy+7r8vhrtLJ8DMUwpGgEGIscEhCHxOHF14=";
     };
 
     npmFlags = ["--legacy-peer-deps"];
@@ -124,7 +124,7 @@
     npmDeps = fetchNpmDeps {
       name = "${pname}-backend-npm-deps";
       src = lockDir ./backend-package-lock.json;
-      hash = "sha256-MS2NKAu9VYxPkPcO8xmVYetKZP9sr6osb8/1TTxtjBM=";
+      hash = "sha256-8WaBsgu0tAyMYo6iJUfl1n9D4I2gILGmXJt5dy2WsRo=";
     };
 
     # --ignore-scripts skips the network-dependent postinstalls of prisma,
