@@ -5,7 +5,7 @@
 }:
 callPackage ./common.nix {} {
   pname = "crw";
-  version = "0.47.0";
+  version = "0.61.4";
 
   src = fetchFromGitHub {
     owner = "us";
