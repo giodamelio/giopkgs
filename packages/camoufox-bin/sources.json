@@ -1,14 +1,14 @@
 {
-  "version": "158.0.1-beta.41",
-  "tag": "v158.0.1-beta.41",
+  "version": "159.0-beta.54",
+  "tag": "v159.0-beta.54",
   "assets": {
     "x86_64-linux": {
-      "url": "https://github.com/daijro/camoufox/releases/download/v158.0.1-beta.41/camoufox-158.0.1-beta.41-lin.x86_64.zip",
-      "hash": "sha256-XHaT5f/dTu2oEyebiPSaxzeRGt//WFKvs64+KdeoqsM="
+      "url": "https://github.com/daijro/camoucat/releases/download/v159.0-beta.54/camoucat-159.0-beta.54-lin.x86_64.zip",
+      "hash": "sha256-zgzW+Vs/u7XN1aPygUj3B5JDDEnFx6yEM9JovViv/Fs="
     },
     "aarch64-linux": {
-      "url": "https://github.com/daijro/camoufox/releases/download/v158.0.1-beta.41/camoufox-158.0.1-beta.41-lin.arm64.zip",
-      "hash": "sha256-RvujGuE2ua1txAA9tYmbmwqRTr0mtmgF9aeHNQUWU6g="
+      "url": "https://github.com/daijro/camoucat/releases/download/v159.0-beta.54/camoucat-159.0-beta.54-lin.arm64.zip",
+      "hash": "sha256-oO1d4CiQXC8/0V6v/rJ9vMGq3+Nx6kKhFlcMdJU3kgg="
     }
   }
 }
