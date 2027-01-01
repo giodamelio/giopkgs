@@ -20,16 +20,16 @@
 in
   rustPlatform.buildRustPackage (finalAttrs: {
     pname = "hc-tui";
-    version = "0.1.36";
+    version = "0.1.68";
 
     src = fetchFromGitHub {
       owner = "followcat";
       repo = "hc-tui";
       tag = "v${finalAttrs.version}";
-      hash = "sha256-389IHgWDBaemgoIPC2nLorlupWyjd0TZnVLXjjj6hr4=";
+      hash = "sha256-4s+jcP/oXkINCpQ02KWCsQeQELVf9vho0iJQfDoNYCQ=";
     };
 
-    cargoHash = "sha256-fvCiOZnwbNf2IuLNP0qdAuVQBu93LR8+z3acKG1AMI4=";
+    cargoHash = "sha256-d87F8t849eHal6Gut3/tq77hxj3GxqgtIYXW4wgULrc=";
 
     sourceRoot = "source";
 
