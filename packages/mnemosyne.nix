@@ -69,14 +69,14 @@
 in
   python.pkgs.buildPythonApplication rec {
     pname = "mnemosyne";
-    version = "4.0.0";
+    version = "4.2.5";
     pyproject = true;
 
     src = fetchFromGitHub {
       owner = "mnemosyne-oss";
       repo = "mnemosyne";
       tag = "v${version}";
-      hash = "sha256-2Llf/Tl8/vdqdVI5YprkjAWnXOKph83VpA56TIXdWaQ=";
+      hash = "sha256-HvshiP3FLMgNp6RBPB6OLYfy8+g1K5lUCk6Khnj32rw=";
     };
 
     build-system = [python.pkgs.setuptools];
